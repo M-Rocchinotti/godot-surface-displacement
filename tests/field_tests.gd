@@ -1016,13 +1016,15 @@ func test_split_screen() -> void:
 	h.scene.add_child(cam_c)
 	cam_c.global_position = Vector3(-30, 20, 0)
 	var mask_c := cam_c.cull_mask
-	gads._layer_warned[cam_c.get_instance_id()] = true # its warning is expected (not a log problem)
+	var unwarned := not gads._layer_warned.has(cam_c.get_instance_id())
 	gads.camera_layers = 0x30000 # the main layer and one extra
-	gads.extra_cameras = [cam_b, cam_c] as Array[Camera3D]
+	gads.extra_cameras = [cam_b, cam_c] as Array[Camera3D] # warns once for cam_c (run_all.py expects it)
 	await h.frames(4)
 	check(f.get_view_cameras() == ([cam_b] as Array[Camera3D]) and not (cam_c.cull_mask & gads.camera_layers) and (cam_c.cull_mask & 1)
 			and cam_b.cull_mask & f.get_view_mesh_instance(cam_b).layers,
 		"an extra camera beyond camera_layers gets no view and sees none of the grids (parallax only)")
+	check(unwarned and gads._layer_warned.has(cam_c.get_instance_id()) and not gads._layer_warned.has(cam_b.get_instance_id()),
+		"the camera left over is warned about once (recorded), the one with a layer is not")
 	gads.extra_cameras = [] as Array[Camera3D]
 	gads.camera_layers = 0xF0000
 	await h.frames(2)
