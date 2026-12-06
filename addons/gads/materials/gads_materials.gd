@@ -333,11 +333,12 @@ static func combine_layers(materials: Array, masks: Array = [LayerMask.VERTEX_R,
 			scale = (get_param(layer, "uv_scale") as Vector2).x / maxf((get_param(main, "uv_scale") as Vector2).x, 1e-6)
 		else:
 			scale = (get_param(main, "texture_size_m") as Vector2).x / maxf((get_param(layer, "texture_size_m") as Vector2).x, 1e-6)
+		# get_texture: a layered material (e.g. loaded from disk) keeps its main maps as layer sources.
 		layer_defs.append({
-			"albedo": layer.get_shader_parameter("albedo_texture"),
-			"normal": layer.get_shader_parameter("normal_texture"),
-			"orm": layer.get_shader_parameter("orm_texture"),
-			"height": layer.get_shader_parameter("height_texture"),
+			"albedo": get_texture(layer, "albedo_texture"),
+			"normal": get_texture(layer, "normal_texture"),
+			"orm": get_texture(layer, "orm_texture"),
+			"height": get_texture(layer, "height_texture"),
 			"height_m": get_param(layer, "height_m"),
 			"scale": scale,
 			"amount": 1.0,
@@ -348,6 +349,9 @@ static func combine_layers(materials: Array, masks: Array = [LayerMask.VERTEX_R,
 	_apply_layer_arrays(out, layer_defs)
 	return out
 
+
+## The largest side of a layered material's texture arrays: a bigger map is downscaled into them.
+const LAYER_ARRAY_MAX_SIZE := 2048
 
 ## The main-layer texture parameters a layered material carries as slice 0 of its layer_* arrays
 ## (channel name -> parameter), and each channel's array format and empty-slice fill (the main
@@ -378,12 +382,15 @@ static func get_texture(material: ShaderMaterial, name: String) -> Texture2D:
 
 ## Sets a texture parameter of a GADS material. On a layered material a main-layer map
 ## ("albedo_texture", "normal_texture", "orm_texture", "height_texture") lives in slice 0 of the
-## layer array, so that channel's array is rebuilt too.
+## layer array, so that channel's array is rebuilt too (a material in the pre-1c layout is
+## upgraded first, see [method upgrade_layered]).
 static func set_texture(material: ShaderMaterial, name: String, texture: Texture2D) -> void:
+	upgrade_layered(material)
 	material.set_shader_parameter(name, texture)
 	if not parse(material.shader).get("layered", false) or not material.has_meta(&"gads_layer_sources"):
 		return
-	var sources: Dictionary = material.get_meta(&"gads_layer_sources")
+	# A new dictionary (not changed in place), so an undo can give the old one back.
+	var sources: Dictionary = (material.get_meta(&"gads_layer_sources") as Dictionary).duplicate()
 	for channel: String in LAYER_CHANNELS:
 		if LAYER_CHANNELS[channel][0] == name:
 			var list: Array = (sources.get(channel, []) as Array).duplicate()
@@ -395,16 +402,35 @@ static func set_texture(material: ShaderMaterial, name: String, texture: Texture
 			return
 
 
-## Brings a layered material saved before the main layer moved into the texture arrays (arrays of
-## [constant LAYERED_LAYERS] slices, the main maps as separate textures) to the current layout:
-## each array gets the main map as slice 0, the old slices after it. Returns true if it changed
-## anything. Called for every material a [GADSManager] registers and by [GADSTerrain3D]; a material
-## already in the current layout (or not layered) is left alone.
-static func upgrade_layered(material: ShaderMaterial) -> bool:
-	if material == null or not parse(material.shader).get("layered", false):
+## Whether [param material] is a layered GADS material in the layout before the main layer moved
+## into the texture arrays (v1.1, "Stage 1c"): arrays of [constant LAYERED_LAYERS] slices (or none)
+## and no "gads_layer_sources" metadata. [method upgrade_layered] brings it to the current layout.
+static func needs_layer_upgrade(material: ShaderMaterial) -> bool:
+	if material == null or material.has_meta(&"gads_layer_sources") or not parse(material.shader).get("layered", false):
 		return false
 	var old := material.get_shader_parameter("layer_albedo") as Texture2DArray
-	if old == null or old.get_layers() != LAYERED_LAYERS:
+	return old == null or old.get_layers() == LAYERED_LAYERS
+
+
+## Upgrades every layered GADS material of [param node] ([method materials_of]) that is in the
+## pre-1c layout ([method upgrade_layered]). Returns how many it upgraded.
+static func upgrade_layered_of(node: Node) -> int:
+	var count := 0
+	for m in materials_of(node):
+		if m is ShaderMaterial and upgrade_layered(m as ShaderMaterial):
+			count += 1
+	return count
+
+
+## Brings a layered material saved before the main layer moved into the texture arrays (arrays of
+## [constant LAYERED_LAYERS] slices, the main maps as separate textures) to the current layout:
+## each array gets the main map as slice 0, the old slices after it (none if it had no arrays).
+## Returns true if it changed anything. Called wherever GADS meets a material: a [GADSManager]
+## registering it, [GADSTerrain3D], [GADSMeshInstance3D] and [method GADS.surface], the material
+## inspector, Validate Setup and [method set_texture]; a material already in the current layout
+## (or not layered) is left alone.
+static func upgrade_layered(material: ShaderMaterial) -> bool:
+	if not needs_layer_upgrade(material):
 		return false
 	var sources := {}
 	for channel: String in LAYER_CHANNELS:
@@ -498,7 +524,7 @@ static func _layer_tint_vec4(value: Variant) -> Vector4:
 ## (sRGB albedo averaged in the stored space, normal maps renormalised), and regenerating them here
 ## with a plain [method Image.generate_mipmaps] flattened the normals and brightened the field. Mips
 ## are only (re)built for a fill slice or a layer resized to the common resolution, where none carry.
-static func build_layer_array(textures: Array, format: Image.Format, fill: Color, max_size := 2048) -> Texture2DArray:
+static func build_layer_array(textures: Array, format: Image.Format, fill: Color, max_size := LAYER_ARRAY_MAX_SIZE) -> Texture2DArray:
 	var size := 4
 	for tex in textures:
 		if tex is Texture2D:

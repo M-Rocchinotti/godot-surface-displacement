@@ -419,7 +419,7 @@ func _finest_texel() -> float:
 	for m: ShaderMaterial in layers:
 		if m == null:
 			continue
-		var tex := m.get_shader_parameter("height_texture") as Texture2D
+		var tex := GADSMaterials.get_texture(m, "height_texture")
 		var size: Vector2 = _param(m, "texture_size_m")
 		if tex != null:
 			finest = minf(finest, size.x / tex.get_width())
@@ -446,7 +446,7 @@ func _layer_h(m: ShaderMaterial, xz: Vector2) -> float:
 
 
 func _layer_relief(m: ShaderMaterial, xz: Vector2) -> float:
-	var tex := m.get_shader_parameter("height_texture") as Texture2D
+	var tex := GADSMaterials.get_texture(m, "height_texture")
 	if tex == null:
 		return 0.0
 	var img: Image = _height_images.get(tex)
@@ -833,11 +833,11 @@ func _apply_layers() -> void:
 			for fx in effects:
 				fx.append(Vector4.ZERO)
 			continue
-		var height_tex: Texture2D = _param(m, "height_texture")
+		var height_tex: Texture2D = GADSMaterials.get_texture(m, "height_texture")
 		heights.append(height_tex)
-		albedos.append(_param(m, "albedo_texture"))
-		normals.append(_param(m, "normal_texture"))
-		orms.append(_param(m, "orm_texture"))
+		albedos.append(GADSMaterials.get_texture(m, "albedo_texture"))
+		normals.append(GADSMaterials.get_texture(m, "normal_texture"))
+		orms.append(GADSMaterials.get_texture(m, "orm_texture"))
 		var remap: Vector2 = _param(m, "height_remap")
 		a.append(Vector4(_param(m, "height_m"), remap.x, remap.y, _param(m, "normal_strength")))
 		var size: Vector2 = _param(m, "texture_size_m")
