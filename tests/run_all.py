@@ -69,8 +69,11 @@ EXPECTED = {
     "logic tests": [r"another GADSDeformationField \(.*\) already drives the shader globals",
                     r"GADS: procedural (craters|noise): (scale|\d+ spots)"],
     "field tests": [r"more extra cameras than camera_layers leave room for"],
-    "terrain tests": [r"refused on a sparse \(region-file streamed\) terrain",
-                      r"chunk_quads 48 is not a power of two", r"region files in .* have an invalid header"],
+    "terrain tests": [r"GADS: SparseEdit(Off)?: .* refused on a sparse \(region-file streamed\) terrain",
+                      r"GADS: SparseEdit: (Generate GADS Terrain|Apply GADS Road) is not possible on a terrain streamed",
+                      r"GADS: SparseEditLocked: Apply GADS Road waits: an erosion",
+                      r"chunk_quads 48 is not a power of two",
+                      r"region files in user://gads_bad_header have an invalid header"],
 }
 
 

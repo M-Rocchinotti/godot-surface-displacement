@@ -29,6 +29,7 @@ func _run() -> void:
 	await _test("region_data_streams_by_distance", test_region_residency)
 	await _test("collision_streams_by_distance", test_collision_streaming)
 	await _test("sparse_terrain_refuses_edits", test_sparse_edit_refused)
+	await _test("sparse_terrain_streaming_off_loads_whole", test_sparse_stream_off)
 	await _test("validates_chunk_quads_and_region_headers", test_grid_validation)
 	await _test("streams_around_every_camera", test_streaming_cameras)
 	await _test("imports_heightmaps_as_regions", test_import_regions)
@@ -850,6 +851,28 @@ func test_sparse_edit_refused() -> void:
 	check(t.save_regions(dir) == OK, "save_regions() to its own directory is OK (nothing to write)")
 	check(t.save_regions(other) == ERR_UNAVAILABLE and _dir_files(other, "region_", "res").is_empty(), "save_regions() elsewhere is refused and writes nothing")
 	check(_region_bytes(dir) == before, "every region file is byte-identical")
+	# The editor's actions (Generate, Erode, a road's Apply to Terrain) check once at their start and
+	# leave without running the edit (one warning each, no undo step); so does a locked terrain.
+	var ran := [false]
+	GADSTerrainEdit.run(t, "Generate GADS Terrain", func() -> void: ran[0] = true)
+	var road := GADSTerrainPath3D.new()
+	t.add_child(road) # its terrain: the parent
+	road.curve = Curve3D.new()
+	road.curve.add_point(probe)
+	road.curve.add_point(probe + Vector3(8, 0, 0))
+	var road_rect := road.apply()
+	check(t.is_sparse() and not ran[0] and road_rect == Rect2i(), "the editor's actions refuse at their start on a sparse terrain")
+	road.queue_free()
+	var whole := make_terrain()
+	whole.name = "SparseEditLocked"
+	root.add_child(whole)
+	GADSTerrainEdit.set_locked(whole, true)
+	GADSTerrainEdit.run(whole, "Apply GADS Road", func() -> void: ran[0] = true)
+	GADSTerrainEdit.set_locked(whole, false)
+	var ran_locked: bool = ran[0]
+	GADSTerrainEdit.run(whole, "Apply GADS Road", func() -> void: ran[0] = true)
+	check(not ran_locked and ran[0], "an edit waits while the terrain is locked (an erosion running), and runs after")
+	whole.queue_free()
 	# Assigning a whole hole map leaves sparse residency, as the other map setters do (audit #23).
 	t.holes = ImageTexture.create_from_image(Image.create(nx, nx, false, Image.FORMAT_L8))
 	check(not t._sparse, "assigning a hole map leaves sparse residency")
@@ -857,6 +880,107 @@ func test_sparse_edit_refused() -> void:
 	await process_frame
 	_clear_dir(dir)
 	_clear_dir(other)
+
+
+## Review finding: a sparse terrain set to stream_radius = 0 must never be edited and saved from
+## empty (flat) maps. With its region files it loads them whole (the documented "load with
+## stream_radius = 0 to edit" workflow): the edit lands on the real heights and save_regions()
+## writes it, every other region keeping its heights and splat. Without them (the files gone) it
+## stays sparse: edits are refused and save_regions() writes nothing, the files byte-identical.
+func test_sparse_stream_off() -> void:
+	var grass := layer_material(2.0, Color(0.2, 0.6, 0.2))
+	var rock := layer_material(4.0, Color(0.5, 0.5, 0.5))
+	var dir := "user://gads_sparse_off"
+	_clear_dir(dir)
+	var nx := 257
+	var src := GADSTerrain3D.new()
+	src.name = "SparseEditOffSrc"
+	src.heightmap = ImageTexture.create_from_image(_ramp_height(nx))
+	src.splatmap = ImageTexture.create_from_image(_gradient_splat(nx))
+	src.size = Vector2(128, 128)
+	src.height_scale = 20.0
+	src.vertex_spacing = 0.5
+	src.chunk_quads = 32
+	src.detail_field = false
+	src.layers = [grass, rock] as Array[ShaderMaterial]
+	src.region_size = 32.0
+	root.add_child(src)
+	check(src.save_regions(dir) == OK, "the source saved its region files")
+	var probe := Vector3(-50, 0, -50)
+	var far := Vector3(50, 0, 50)
+	var src_probe := src.get_height(probe)
+	var src_far := src.get_height(far)
+	var src_far_w := src.get_layer_weights(far)
+	src.queue_free()
+	var before := _region_bytes(dir)
+	var make := func() -> GADSTerrain3D:
+		var t := GADSTerrain3D.new()
+		t.name = "SparseEditOff"
+		t.height_scale = 20.0
+		t.vertex_spacing = 0.5
+		t.chunk_quads = 32
+		t.stream_radius = 20.0
+		t.detail_field = false
+		t.layers = [grass, rock] as Array[ShaderMaterial]
+		return t
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var cam := Camera3D.new()
+	holder.add_child(cam)
+	cam.position = Vector3(-56, 20, -56)
+	# 1. The files are there: streaming off loads them whole, edits and saves real data.
+	var t: GADSTerrain3D = make.call()
+	holder.add_child(t)
+	t.stream_camera = t.get_path_to(cam)
+	check(t.load_regions(dir) and t._sparse_active(), "loaded sparsely")
+	await _settle(t)
+	t.stream_radius = 0.0
+	await process_frame
+	check(not t._sparse and t.heightmap != null and t.splatmap != null and absf(t.get_height(far) - src_far) < 1e-4,
+		"stream_radius = 0 loaded the whole maps (far height %.4f, source %.4f)" % [t.get_height(far), src_far])
+	check(t.sculpt(probe, 4.0, GADSSculpt.Mode.RAISE, 2.0).has_area(), "the whole terrain can be sculpted")
+	check(t.save_regions(dir) == OK, "and saved")
+	t.queue_free()
+	await process_frame
+	var back: GADSTerrain3D = make.call()
+	back.stream_radius = 0.0
+	holder.add_child(back)
+	check(back.load_regions(dir), "the saved files load")
+	check(absf(back.get_height(probe) - (src_probe + 2.0)) < 1e-3 and absf(back.get_height(far) - src_far) < 1e-4
+		and back.get_layer_weights(far).distance_to(src_far_w) < 1e-4,
+		"the files hold the edit (%.3f m raised) and the far region's real heights and splat (not flat)" % (back.get_height(probe) - src_probe))
+	back.queue_free()
+	await process_frame
+	# 2. The files cannot be read: it stays sparse, refuses the edit and writes nothing.
+	_clear_dir(dir)
+	src = GADSTerrain3D.new()
+	src.name = "SparseEditOffSrc"
+	src.heightmap = ImageTexture.create_from_image(_ramp_height(nx))
+	src.splatmap = ImageTexture.create_from_image(_gradient_splat(nx))
+	src.size = Vector2(128, 128)
+	src.height_scale = 20.0
+	src.vertex_spacing = 0.5
+	src.chunk_quads = 32
+	src.detail_field = false
+	src.region_size = 32.0
+	root.add_child(src)
+	src.save_regions(dir)
+	src.queue_free()
+	before = _region_bytes(dir)
+	var s: GADSTerrain3D = make.call()
+	holder.add_child(s)
+	s.stream_camera = s.get_path_to(cam)
+	check(s.load_regions(dir), "loaded sparsely again")
+	await _settle(s)
+	s._region_dir = "user://gads_sparse_off_missing" # the files are gone as far as the terrain knows
+	s.stream_radius = 0.0
+	await process_frame
+	check(s._sparse and s.sculpt(probe, 4.0, GADSSculpt.Mode.RAISE, 2.0) == Rect2i(), "without its files it stays sparse and refuses the edit")
+	s.save_regions(dir)
+	check(_region_bytes(dir) == before, "every region file is byte-identical (never flattened)")
+	holder.queue_free()
+	await process_frame
+	_clear_dir(dir)
 
 
 ## Split screen: a region-file-backed streaming terrain with a GADSManager extra camera at the far
