@@ -79,6 +79,48 @@ All notable changes to this project are documented here. The format follows
   (triangles; `PointMesh` points). `GADSMeshBaker.rs_surface_reads` counts the remaining readbacks;
   the logic tests check that spawning 200 primitive meshes takes none, and the bake tests check the
   answer against the RenderingServer for every `PrimitiveMesh` type.
+- **Editing a sparse terrain no longer flattens the regions that are not loaded.** On a
+  `GADSTerrain3D` streaming from region files, an edit built whole-terrain maps from the resident
+  regions only (the rest flat at `height_offset`, no splat, no holes), and `save_regions()` could
+  then write that over the far region files. Every edit (`sculpt`, `paint_splatmap`,
+  `paint_colour` / `paint_wetness`, `flatten_path`, `cut_holes`, `erode`, `apply_heights`,
+  `generate_heights`, `make_*_editable`, `set_*_region`, `get_*_image`) now refuses there with an
+  error and changes nothing; `save_regions()` writes nothing to the terrain's own region directory
+  and refuses another one. Assigning `holes` now leaves sparse mode like the other maps.
+- **Terrain painting no longer races the streaming worker threads.** Chunk and ground-window tasks
+  read the painted weights while `paint_layer` could write into the same dictionary (it copied only
+  while chunk tasks ran) and `set_painted_weights` / `clear_paint` replaced it. Each task now gets
+  the weights it started with; painting while any task runs paints into a copy.
+- **`chunk_quads` and region headers are validated.** A script value that is not a power of two
+  (48, 100) made the chunk builders read before the heights buffer or index past the vertices; it
+  is now snapped to the nearest power of two in 8..256 with a warning, and `load_regions()` refuses
+  files whose header has an invalid `chunk_quads` or size.
+- **Procedural craters and ripples no longer hang on large maps**: `height_image()` caps `scale` at
+  1024 (beyond it `scale^2` overflowed) and the spot count at 2e9 texel-spot pairs, with a warning.
+- **One `GADSDeformationField` owns the shader globals.** Two fields swapped them every frame
+  (flicker). The first in the tree keeps them, another warns and stays inactive; `make_active()`
+  and `is_active()` are new, and the owner leaving hands them on. `set_state()` / `load_from()`
+  refuse data of the wrong size.
+- **The near field's self-shadow** marches the ground weights the view ray used, not the blend
+  weights at the hit (wrong shadows at layer transitions).
+- **Depth write** rounds the depth relative to the nearer end of 0..1, so a conventional depth range
+  (Compatibility) no longer steps by centimetres a few metres out.
+- **Pebbles** hide while their field has no ground (a runtime bake running or failed); the field has
+  `has_ground()`.
+- **`get_surface_height()`** reads a layer's height map again after its texture changes
+  (`set_image`, a reimport) and keeps CPU copies only of the current layers' maps.
+- **Prop geometry** drops a candidate whose mesh was cleared (an error four times a second) and
+  restarts a proxy whose source mesh changed.
+- **`GADSReliefCollider3D`** without a source searches the scene twice a second, not every physics
+  tick.
+- **Editor**: a terrain stroke released outside the 3D viewport ends at the next mouse event (it
+  merged with the next stroke into one undo step); the GDScript erosion runs in the plugin, so it
+  survives the inspector being freed, and the brushes leave the terrain alone until its result
+  lands; a main-map change on a pre-1.1 layered material upgrades it before recording the undo, so
+  undo no longer writes empty layer sources over its old arrays.
+- **Tests**: `run_all.py` finds Blender through `BLENDER_BIN`, `tools/.blender_path` or `PATH` and
+  prints a SKIP line when there is none (it was a hard-coded path); suites list the warnings and
+  errors they provoke on purpose.
 
 ## [1.0.0] - 2026-10-10
 
