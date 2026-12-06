@@ -303,6 +303,20 @@ others), then entries whose share would fall under the minimum are fixed at it, 
 shared again until nothing changes. A mesh tessellates again when its share changes by a quarter
 or the scale changes.
 
+**Several cameras.** The field's vertex shader takes the camera from uniforms (`field_origin`,
+`field_camera`: the snapped grid position and the tracked camera), not from the view, so one
+material can only follow one camera. An extra camera therefore gets its own MeshInstance3D with a
+duplicate of the field's material (textures shared by reference), on a render layer of its own;
+the manager points each camera's cull mask at its layer. Considered instead: per-instance shader
+uniforms (one material) would have needed a shader change on every variant, and a per-viewport
+RenderingServer instance has no API for "visible in this viewport only" besides layers anyway.
+The copy's parameters are copied from the field's only when the field's parameter version grows
+(the same rule the pebble scatter follows), then its own are set on top: the morph ranges and
+fade of its ring count, and, under a streamed terrain, its own ground window. With one camera the
+field and scatter check one empty dictionary per frame and change no layer; the manager does not
+process at all for cameras. Streaming takes the union of the cameras: a chunk or region is wanted
+within the radius of any camera and dropped only beyond the drop distance of all of them.
+
 ## 7. Resource lifetime
 
 The field and scatter own their render objects as *internal* children (never saved, freed with
