@@ -385,6 +385,8 @@ void fragment() {
 		hit = wpos + v * ((z_hit - z_proxy) * n.y / nv);
 	}
 #endif
+	// The ground weights the relief was marched with (the self-shadow marches the same height field).
+	vec4 w_ground = w;
 	if (layer_count > 1) {
 		// The shading follows the height-aware blend at the hit, as the relief does.
 		vec4 eff;
@@ -490,12 +492,12 @@ void fragment() {
 		}
 		// The shadow starts on the full relief (the true surface), not on the interpolated mesh.
 		f_ss_xz = xz_hit;
-		f_ss_z = steps_used > 0.0 ? z_hit : gads_field_relief(xz_hit, lod, w * pom_fade);
+		f_ss_z = steps_used > 0.0 ? z_hit : gads_field_relief(xz_hit, lod, w_ground * pom_fade);
 		f_ss_n = normalize(world_to_view * n);
 		f_ss_x = world_to_view * vec3(1.0, 0.0, 0.0);
 		f_ss_z_axis = world_to_view * vec3(0.0, 0.0, 1.0);
 		f_ss_up = world_to_view * vec3(0.0, 1.0, 0.0);
-		f_ss_weights = w * pom_fade;
+		f_ss_weights = w_ground * pom_fade;
 		f_ss_params = vec4(lod, amp * displaceable, gads_shadow.w * strength * in_range * effects_keep, spec);
 	}
 #endif
