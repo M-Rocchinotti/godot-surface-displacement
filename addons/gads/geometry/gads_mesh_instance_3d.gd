@@ -603,8 +603,11 @@ func _apply_state(state: Dictionary) -> void:
 	notify_property_list_changed()
 
 
-## The Compatibility (OpenGL/WebGL) renderer ignores instance shader parameters, so the baked flag
-## cannot ride [constant BAKED_PARAMETER] there. Detected once by the absence of a RenderingDevice.
+## Whether to also carry the baked flag on a material duplicate (Compatibility: no RenderingDevice).
+## Older engines' Compatibility renderer ignored instance shader parameters; on Godot 4.7.2's
+## desktop OpenGL [constant BAKED_PARAMETER] does reach the shader (also for mesh-surface materials,
+## which the duplicate does not cover; tests/renderer_tests.gd checks that), so the duplicate is a
+## safety net for material_override. WebGL 2 is not verified.
 static func _instance_uniforms_unsupported() -> bool:
 	return RenderingServer.get_rendering_device() == null
 

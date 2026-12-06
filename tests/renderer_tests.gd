@@ -117,8 +117,9 @@ func _test_variants() -> void:
 
 
 ## A baked GADSMeshInstance3D shows its albedo, not the dark parallax path. On the Compatibility
-## renderer the baked flag cannot ride an instance uniform (ignored there), so GADSMeshInstance3D
-## carries it on a per-mesh material (gads_baked_u); this check would fail without that.
+## renderer GADSMeshInstance3D also carries the baked flag on a per-mesh material (gads_baked_u) for
+## material_override; a material on the mesh's surface relies on the instance uniform, which Godot
+## 4.7.2's OpenGL honours (checked here with the cost view: no parallax march on the baked mesh).
 func _test_baked() -> void:
 	print("\n== baked mesh shades on this renderer")
 	if not GADSMeshBaker.is_available():
@@ -159,6 +160,43 @@ func _test_baked() -> void:
 	var mean := sum / maxf(n, 1)
 	print("  baked plane mean luminance %.3f" % mean)
 	check(node.baked and mean > 0.2, "a baked mesh shows its albedo (not the dark parallax path)")
+	# Audit #15: the same with the material on the mesh's surface (an imported glTF's usual case)
+	# rather than material_override, which the Compatibility duplicate does not cover: the baked flag
+	# must still reach the shader (instance parameters, checked to work on Godot 4.7.2's OpenGL).
+	node.queue_free()
+	var surf_plane := PlaneMesh.new()
+	surf_plane.size = Vector2(2, 2)
+	surf_plane.orientation = PlaneMesh.FACE_Z
+	surf_plane.material = mat
+	var node2 := GADSMeshInstance3D.new()
+	node2.source_mesh = surf_plane
+	node2.quality = GADSMeshInstance3D.Quality.LOW
+	scene.add_child(node2)
+	node2.bake(true)
+	for i in 10:
+		await process_frame
+	var img2 := await _capture()
+	var sum2 := 0.0
+	var n2 := 0
+	for yy in range(SIZE.y / 2 - 40, SIZE.y / 2 + 40, 6):
+		for xx in range(SIZE.x / 2 - 60, SIZE.x / 2 + 60, 6):
+			sum2 += img2.get_pixel(xx, yy).get_luminance()
+			n2 += 1
+	var mean2 := sum2 / maxf(n2, 1)
+	# The cost view: a mesh drawing the baked path marches no parallax steps (no relief on relief).
+	var debug_before: Variant = GADSGlobals.get_value(GADSGlobals.DEBUG)
+	GADSGlobals.set_value(GADSGlobals.DEBUG, Vector4(GADSManager.DebugView.COST, 0.1, 0, 0))
+	for i in 3:
+		await process_frame
+	var cost := await _capture()
+	GADSGlobals.set_value(GADSGlobals.DEBUG, debug_before)
+	var most := 0.0
+	for yy in range(SIZE.y / 2 - 40, SIZE.y / 2 + 40, 4):
+		for xx in range(SIZE.x / 2 - 60, SIZE.x / 2 + 60, 4):
+			most = maxf(most, cost.get_pixel(xx, yy).r)
+	print("  baked plane (surface material) mean luminance %.3f, most parallax steps %.0f" % [mean2, most * 64.0])
+	check(node2.baked and node2.material_override == null and absf(mean2 - mean) < 0.05 and most == 0.0,
+			"a baked mesh with its material on the surface takes the baked path too (no parallax march; %.3f vs %.3f)" % [mean2, mean])
 
 
 ## A depth-write wall without relief at 5 m and an unshaded red box 0.5 m in front of it: the box
