@@ -247,6 +247,8 @@ func _ready() -> void:
 	if baked and mesh == null and not is_streaming():
 		push_warning("GADS: %s lost its baked mesh (%s); showing the source mesh until it is baked again." % [name, bake_stats.get("path", "?")])
 		_apply_state({"baked": false})
+	# A layered material saved before v1.1 carries its main maps outside its texture arrays.
+	GADSMaterials.upgrade_layered_of(self)
 	_apply_parameter()
 	_update_collision()
 	_sync_clusters()

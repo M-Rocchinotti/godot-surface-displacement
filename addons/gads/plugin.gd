@@ -1227,4 +1227,7 @@ func validate() -> void:
 	if root == null:
 		push_warning("GADS: open a scene first.")
 		return
-	GADSValidator.print_report(GADSValidator.validate(root))
+	var issues := GADSValidator.validate(root, true) # also upgrades pre-1.1 layered materials
+	GADSValidator.print_report(issues)
+	if issues.any(func(i: Dictionary) -> bool: return i.get("fixed", false)):
+		EditorInterface.mark_scene_as_unsaved()

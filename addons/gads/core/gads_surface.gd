@@ -67,6 +67,9 @@ var quality: int:
 
 func _init(target: GeometryInstance3D) -> void:
 	node = target
+	# A layered material saved before v1.1 carries its main maps outside its texture arrays.
+	if node != null:
+		GADSMaterials.upgrade_layered_of(node)
 
 
 ## The node's GADS materials (override, surface materials, overlay).
