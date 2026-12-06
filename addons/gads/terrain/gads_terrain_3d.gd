@@ -205,6 +205,11 @@ const MAX_CHUNK_QUADS := 256
 @export_range(0.0, 20000.0, 1.0, "or_greater", "suffix:m") var stream_radius := 0.0:
 	set(value):
 		stream_radius = maxf(value, 0.0)
+		# A sparse (region-file streamed) terrain set to 0 becomes a whole one: its maps are loaded
+		# whole from the region files (so it can be edited and saved), not left empty (flat).
+		if _sparse and stream_radius <= 0.0 and is_inside_tree() and not _region_dir.is_empty():
+			if load_regions(_region_dir):
+				return
 		_queue_rebuild()
 ## The camera to stream around; empty: the viewport's (the editor's in the editor).
 @export var stream_camera: NodePath
@@ -428,13 +433,22 @@ func _sparse_active() -> bool:
 	return _sparse and is_streaming()
 
 
+## Whether the terrain is backed by region files with only its resident regions loaded (not whole
+## maps): it cannot be edited or saved then. [member stream_radius] = 0 loads it whole.
+func is_sparse() -> bool:
+	return _sparse
+
+
 ## Editing a sparse terrain is not supported: only the resident regions are in memory, and every
 ## editable map is a whole-terrain array, so an edit would materialise the regions that are not
 ## loaded as flat ground (and [method save_regions] would write that over their files). Each edit
 ## entry point asks this first: true (after an error naming [param what]) means "refuse, change
 ## nothing". Load the region files on a terrain with [member stream_radius] = 0 (whole) to edit them.
+## Checks [member _sparse] (backed by region files, no whole maps loaded), not
+## [method _sparse_active]: a sparse terrain whose streaming was turned off without its maps being
+## reloaded whole holds no real data either.
 func _refuse_sparse_edit(what: String) -> bool:
-	if not _sparse_active():
+	if not _sparse:
 		return false
 	push_error("GADS: %s: %s refused on a sparse (region-file streamed) terrain: only the resident regions are loaded, an edit would flatten the rest. Load the regions with stream_radius = 0 to edit them." % [name, what])
 	return true
@@ -1417,7 +1431,7 @@ func _edit_stem() -> String:
 ## directory writes nothing and returns [constant OK]; saving elsewhere is refused
 ## ([constant ERR_UNAVAILABLE]).
 func save_regions(dir := data_directory) -> Error:
-	if _sparse_active():
+	if _sparse:
 		# The store holds only the resident tiles, unchanged from their files (edits are refused):
 		# nothing to write back, and a partial set elsewhere would be useless (or, over another set,
 		# destructive). Never write what is not held in full.
@@ -1579,6 +1593,7 @@ func load_regions(dir := data_directory) -> bool:
 	var loaded := _read_region_files(dir)
 	if loaded.is_empty():
 		return false
+	_leave_sparse() # every map is loaded whole: editable and savable again
 	_regions.clear()
 	_region_dims.clear()
 	for coord: Vector2i in loaded:
@@ -2017,7 +2032,7 @@ func _levels() -> int:
 ## Re-partitions the store from the current coalesced view. Called after every change to the maps,
 ## so _regions always equals the live maps split into the region grid.
 func _region_sync() -> void:
-	if _sparse_active():
+	if _sparse:
 		return # the store is the resident region tiles, never a split of the (empty) whole maps
 	_regions.clear()
 	_region_dims.clear()
