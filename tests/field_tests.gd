@@ -40,6 +40,7 @@ func _run() -> void:
 	await _test("pebbles_stay_put", test_pebbles)
 	await _test("split_screen_cameras", test_split_screen)
 	await _test("shadows_follow_the_camera_cull_mask", test_shadows_follow_cull_mask)
+	await _test("layered_layer_loaded_from_disk", test_layered_layer_from_disk)
 	await _test("lifetime_resize_viewports", test_lifetime)
 	await _test("demo_scenes_render", test_demo_scenes)
 	await _test("demo_camera_flies", test_demo_camera)
@@ -1046,6 +1047,54 @@ func test_split_screen() -> void:
 		"and with the last one removed everything is as with one camera")
 	second.queue_free()
 	await h.frames(2)
+
+
+## A field layer (and a combine_layers layer) that is a layered material loaded from disk: its main
+## maps are only layer sources there (the layered variant declares no parameters for them), and
+## the field still blends its height map and textures (read through GADSMaterials.get_texture).
+func test_layered_layer_from_disk() -> void:
+	h.new_debug_scene()
+	add_top_camera(Vector2(0.3, -0.2), 0.02)
+	var f_plain := add_field(Harness.make_wave_field(64), 1.0, 0.03, null)
+	var plain: ShaderMaterial = f_plain.layers[0]
+	var path := "user://gads_field_layered_layer.tres"
+	ResourceSaver.save(GADSMaterials.combine_layers([plain]), path)
+	var loaded := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as ShaderMaterial
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	var f := GADSDisplacementField3D.new()
+	f.levels = LEVELS
+	f.resolution = N
+	f.base_spacing = S0
+	f.layers = [loaded]
+	f.bake_on_ready = false
+	h.scene.add_child(f)
+	var cells := Vector2i(20, 20)
+	var flat := PackedFloat32Array()
+	flat.resize(cells.x * cells.y)
+	var ids := PackedInt32Array()
+	ids.resize(cells.x * cells.y)
+	for field: GADSDisplacementField3D in [f_plain, f]:
+		field.ground_bake = GADSGroundBake.from_arrays(cells, flat, ids, Vector2(-1, -1), 0.1)
+	await h.frames(3)
+	var worst := 0.0
+	var lo := INF
+	var hi := -INF
+	for i in 40:
+		var p := Vector3(-0.8 + 0.04 * i, 0, 0.6 - 0.03 * i)
+		var hp := f_plain.get_surface_height(p)
+		lo = minf(lo, hp)
+		hi = maxf(hi, hp)
+		worst = maxf(worst, absf(f.get_surface_height(p) - hp))
+	var relief := hi - lo
+	var arr := f.get_material().get_shader_parameter("layer_height") as Texture2DArray
+	var arr_plain := f_plain.get_material().get_shader_parameter("layer_height") as Texture2DArray
+	check(loaded.get_shader_parameter("height_texture") == null and relief > 0.01 and worst < 1e-5
+			and is_equal_approx(arr.get_layer_data(0).get_pixel(9, 4).r, arr_plain.get_layer_data(0).get_pixel(9, 4).r),
+		"a loaded layered material as a field layer keeps its relief (CPU heights differ by %.6f m, relief %.3f m)" % [worst, relief])
+	var combined := GADSMaterials.combine_layers([plain, loaded])
+	var slice1 := (combined.get_shader_parameter("layer_height") as Texture2DArray).get_layer_data(1)
+	check(is_equal_approx(slice1.get_pixel(9, 4).r, arr_plain.get_layer_data(0).get_pixel(9, 4).r) and slice1.get_pixel(9, 4).r < 0.999,
+		"combine_layers takes a loaded layered material's main maps as an extra layer")
 
 
 ## Godot culls shadow casters by the rendering camera's cull mask (directional, omni and spot

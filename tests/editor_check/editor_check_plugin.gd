@@ -592,6 +592,28 @@ func _run() -> void:
 	_check(preset_ok and is_equal_approx(float(GADSMaterials.get_param(mat, "metallic_scale")), 0.0) and is_equal_approx(float(mat.get_shader_parameter("height_m")), 0.03)
 		and mat.shader == pom_shader, "Surface Preset > Metal Damage sets the displacement (8 mm for a 2 m repeat, metallic), undoable")
 	panel.queue_free()
+	# A layered material's main maps (slice 0 of its arrays, no shader parameters of their own) get
+	# slots in the panel; a change goes through GADSMaterials.set_texture, undoable.
+	var layered_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {}, {"height_m": 0.03}, [])
+	var lpanel = mat_tool.VariantPanel.new()
+	lpanel.target = layered_mat
+	lpanel.undo_redo = manager
+	EditorInterface.get_base_control().add_child(lpanel)
+	var red_img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	red_img.fill(Color.RED)
+	red_img.generate_mipmaps()
+	var red := ImageTexture.create_from_image(red_img)
+	var l_history: UndoRedo = manager.get_history_undo_redo(manager.get_object_history_id(layered_mat))
+	var slice0 := func() -> Color: return (layered_mat.get_shader_parameter("layer_albedo") as Texture2DArray).get_layer_data(0).get_pixel(1, 1)
+	var slots: int = lpanel._maps.size()
+	lpanel.set_main_map("albedo_texture", red)
+	var set_ok: bool = GADSMaterials.get_texture(layered_mat, "albedo_texture") == red and slice0.call().is_equal_approx(Color.RED) 		and lpanel._maps["albedo_texture"].edited_resource == red
+	l_history.undo()
+	var undo_ok: bool = GADSMaterials.get_texture(layered_mat, "albedo_texture") == null and slice0.call().is_equal_approx(Color.WHITE)
+	l_history.redo()
+	_check(slots == 4 and set_ok and undo_ok and GADSMaterials.get_texture(layered_mat, "albedo_texture") == red and slice0.call().is_equal_approx(Color.RED),
+		"a layered material's inspector has main-map slots that set slice 0 of its arrays, undoable")
+	lpanel.queue_free()
 
 	# 18. Bake Selected VoxelGI (GADS Colours): the data saved next to the scene, undoable.
 	var gi := VoxelGI.new()

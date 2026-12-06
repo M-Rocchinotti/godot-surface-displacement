@@ -516,6 +516,36 @@ func test_validator() -> void:
 	check(not messages.contains("WithUV"), "a UV-mapped material on a mesh with UVs is not reported")
 	bad.queue_free()
 
+	# Layered materials: one saved before v1.1 is reported, and upgraded by Validate Setup's fix; a
+	# main map over the arrays' 2048 px is reported as downscaled.
+	var legacy := Node3D.new()
+	var old_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"height": height}, {"height_center": 0.0}, [])
+	old_mat.remove_meta(&"gads_layer_sources")
+	for channel: String in GADSMaterials.LAYER_CHANNELS:
+		var spec: Array = GADSMaterials.LAYER_CHANNELS[channel]
+		old_mat.set_shader_parameter("layer_" + channel, GADSMaterials.build_layer_array([null, null, null], spec[1], spec[2]))
+	old_mat.set_shader_parameter("height_texture", height)
+	var big_img := Image.create(4096, 8, true, Image.FORMAT_RGBA8)
+	var big_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"height": height, "albedo": ImageTexture.create_from_image(big_img)},
+			{"height_center": 0.0}, [])
+	for m: ShaderMaterial in [old_mat, big_mat]:
+		var host := MeshInstance3D.new()
+		host.mesh = PlaneMesh.new()
+		host.material_override = m
+		legacy.add_child(host)
+	# Not in the tree: a GADSManager there would upgrade the material as it enters.
+	var report := "
+".join(GADSValidator.validate(legacy).map(func(i: Dictionary) -> String: return i["message"]))
+	var still_old := GADSMaterials.needs_layer_upgrade(old_mat)
+	var fixed := GADSValidator.validate(legacy, true).filter(func(i: Dictionary) -> bool: return i.get("fixed", false))
+	check(report.contains("pre-1.1 layout") and still_old and fixed.size() == 1 and not GADSMaterials.needs_layer_upgrade(old_mat)
+			and GADSMaterials.get_texture(old_mat, "height_texture") == height
+			and (old_mat.get_shader_parameter("layer_height") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1,
+		"Validate Setup reports a pre-1.1 layered material and its fix upgrades it")
+	check(report.contains("main layer's albedo map is 4096x8") and report.count("downscaled") == 1,
+		"Validate Setup warns that a main map over 2048 px is downscaled into the layer arrays")
+	legacy.free()
+
 
 ## Edits to a Custom preset's settings resource apply without touching the node, and the local
 ## lights' self-shadow flag reaches the shaders only where self-shadowing is on.

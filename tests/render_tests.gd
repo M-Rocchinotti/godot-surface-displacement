@@ -337,6 +337,43 @@ func test_layered() -> void:
 	var d_main := _mean_difference(plain_img, layered_img)
 	print("  main layer from slice 0 vs the plain variant: mean difference %.5f" % d_main)
 	check(d_main < 0.003, "the main layer drawn from slice 0 of the arrays looks like the plain variant (mean difference %.5f)" % d_main)
+	# A layered material saved before v1.1 (main maps as parameters, LAYERED_LAYERS-slice arrays) on
+	# a plain MeshInstance3D: GADS.surface() upgrades it, and it then draws its main layer from slice
+	# 0 like the plain variant (not upgraded, slice 0 would be the first extra layer's white fill).
+	var old := _old_layout(layered, plain)
+	var needed := GADSMaterials.needs_layer_upgrade(old)
+	var after := []
+	var old_img := await _render_lit_plane(old, false, Vector3(0.3, 1.4, 2.0), {}, func(quad: GeometryInstance3D) -> void:
+		GADS.surface(quad)
+		after.append(GADSMaterials.needs_layer_upgrade(old)))
+	var d_old := _mean_difference(plain_img, old_img)
+	print("  pre-1.1 layered material after GADS.surface(): mean difference %.5f" % d_old)
+	check(needed and after == [false] and (old.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+			and d_old < 0.003, "GADS.surface() upgrades a pre-1.1 layered material on a plain MeshInstance3D; it draws slice 0 = main (%.5f)" % d_old)
+	# set_texture() on a material not upgraded yet upgrades it first, then sets slice 0.
+	var old2 := _old_layout(layered, plain)
+	GADSMaterials.set_texture(old2, "orm_texture", plain.get_shader_parameter("orm_texture"))
+	var albedo0 := (old2.get_shader_parameter("layer_albedo") as Texture2DArray).get_layer_data(0)
+	var plain_albedo := (plain.get_shader_parameter("albedo_texture") as Texture2D).get_image().duplicate() as Image
+	if plain_albedo.is_compressed():
+		plain_albedo.decompress()
+	var a0 := albedo0.get_pixel(3, 3)
+	var pa := plain_albedo.get_pixel(3, 3)
+	check(not GADSMaterials.needs_layer_upgrade(old2) and GADSMaterials.get_texture(old2, "albedo_texture") == plain.get_shader_parameter("albedo_texture")
+			and absf(a0.r - pa.r) + absf(a0.g - pa.g) + absf(a0.b - pa.b) < 0.03 and not a0.is_equal_approx(Color.WHITE),
+		"set_texture() upgrades a pre-1.1 layered material first (its other main maps land in slice 0 too)")
+
+
+## [param layered] as saved before v1.1: no layer sources, arrays of the extra layers only (all
+## empty here), the main maps of [param plain] as shader parameters.
+static func _old_layout(layered: ShaderMaterial, plain: ShaderMaterial) -> ShaderMaterial:
+	var old := layered.duplicate() as ShaderMaterial
+	old.remove_meta(&"gads_layer_sources")
+	for channel: String in GADSMaterials.LAYER_CHANNELS:
+		var spec: Array = GADSMaterials.LAYER_CHANNELS[channel]
+		old.set_shader_parameter("layer_" + channel, GADSMaterials.build_layer_array([null, null, null], spec[1], spec[2]))
+		old.set_shader_parameter(spec[0], plain.get_shader_parameter(spec[0]))
+	return old
 
 
 ## Runtime deformation on parallax ground: a 3 cm mark on a flat world-planar ground (the relief
@@ -669,13 +706,16 @@ func test_brdf_parity() -> void:
 	check(d2["max"] < 0.001, "the flat variant samples and normal-maps exactly like ORMMaterial3D")
 
 
-func _render_lit_plane(material: Material, all_lights: bool, camera_position := Vector3(0.3, 1.4, 2.0), variation := {}) -> Image:
+func _render_lit_plane(material: Material, all_lights: bool, camera_position := Vector3(0.3, 1.4, 2.0), variation := {},
+		prepare := Callable()) -> Image:
 	h.new_lit_scene(Color(0.15, 0.17, 0.2))
 	var s := 2.0
 	var quad := h.add_quad(Vector3(-s, 0, s), Vector3(s, 0, s), Vector3(s, 0, -s), Vector3(-s, 0, -s),
 			[Vector2(0, 2), Vector2(2, 2), Vector2(2, 0), Vector2(0, 0)], material)
 	if not variation.is_empty():
 		GADSMaterials.set_variation(quad, variation.get("relief_scale", 1.0), variation.get("tint", Color.WHITE))
+	if prepare.is_valid():
+		prepare.call(quad)
 	var sun := h.add_sun(35.0, 30.0, true, 10.0)
 	sun.light_energy = 1.2
 	if all_lights:
