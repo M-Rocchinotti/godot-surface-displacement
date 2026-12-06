@@ -42,6 +42,8 @@ const LIVE_INTERVAL := 0.5
 
 var _mesh_inspector: EditorInspectorPlugin
 var _terrain_inspector: EditorInspectorPlugin
+var _eroding: GADSTerrain3D # a GDScript erosion runs for it on a worker thread (see erode_terrain)
+var _erode_task := -1
 var _paint_inspector: EditorInspectorPlugin
 var _material_inspector: EditorInspectorPlugin
 var _stroke_node: Node3D # the node of the stroke in progress (null: none)
@@ -103,6 +105,8 @@ func _enter_tree() -> void:
 	add_inspector_plugin(_material_inspector)
 	_terrain_inspector = TerrainInspector.new()
 	_terrain_inspector.edit_heights = edit_terrain_heights
+	_terrain_inspector.erode = erode_terrain
+	_terrain_inspector.is_eroding = is_eroding
 	add_inspector_plugin(_terrain_inspector)
 	_profiler_panel = ProfilerPanel.new()
 	_profiler_panel.undo_redo = get_undo_redo()
@@ -128,6 +132,10 @@ func _enter_tree() -> void:
 
 
 func _exit_tree() -> void:
+	if _erode_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_erode_task) # its result is dropped
+		_erode_task = -1
+	_eroding = null
 	for item in MENUS:
 		remove_tool_menu_item(item)
 	var fs := EditorInterface.get_resource_filesystem()
@@ -1029,6 +1037,8 @@ func sculpt_at(target: Node3D, origin: Vector3, direction: Vector3) -> bool:
 ## One dab on a terrain: its heights (Raise, Lower, Smooth, Flatten) or, with
 ## GADSSculpt.tool_paint >= 0, its layers (0-2) or holes (TerrainInspector.CUT_HOLES, FILL_HOLES).
 func _terrain_dab(terrain: GADSTerrain3D, origin: Vector3, direction: Vector3) -> bool:
+	if terrain == _eroding:
+		return false # its erosion result would overwrite the stroke
 	# The brush lands on the surface as if the holes were closed (Fill Holes needs them).
 	var hit := terrain.intersect_ray(origin, direction, 1e6, false)
 	if not hit.is_finite():
@@ -1130,7 +1140,54 @@ func _terrain_map(terrain: GADSTerrain3D, what: String) -> Variant:
 ## Runs [param edit] (a callable that changes [param terrain]'s heights at once: Generate, Erode)
 ## as one undoable action named [param action_name]; the heightmap is saved after it.
 func edit_terrain_heights(terrain: GADSTerrain3D, action_name: String, edit: Callable) -> void:
+	if terrain == _eroding:
+		return # the running erosion would overwrite it
 	GADSTerrainEdit.run(terrain, action_name, edit, true, false, get_undo_redo())
+
+
+## Erodes [param terrain] as one undoable action: natively at once, else (GDScript, seconds) on a
+## worker thread, applied when done. It runs here, not in the inspector, which is freed whenever
+## the selection changes; while it runs the brushes and the other height edits leave that terrain
+## alone, so the result overwrites nothing made meanwhile.
+func erode_terrain(terrain: GADSTerrain3D, params: Dictionary) -> void:
+	if terrain == null or _eroding != null:
+		return
+	if GADSProcedural.is_available() and not GADSProcedural.force_gdscript:
+		edit_terrain_heights(terrain, "Erode GADS Terrain", func() -> void: terrain.erode(params))
+		return
+	var height := terrain.get_height_image()
+	if height == null:
+		return
+	if _stroke_node == terrain:
+		end_sculpt_stroke()
+	var p := terrain.erosion_params(params)
+	var result := []
+	_eroding = terrain
+	_erode_task = WorkerThreadPool.add_task(func() -> void: result.append(GADSProcedural.erode_image(height, p)), false, "GADS terrain erosion")
+	_finish_erosion(weakref(self), weakref(terrain), _erode_task, result)
+
+
+## Whether a GDScript erosion is running for [param terrain].
+func is_eroding(terrain: GADSTerrain3D) -> bool:
+	return terrain != null and terrain == _eroding
+
+
+## Waits for the erosion task in a static function: a plugin disabled meanwhile (it waited for the
+## task in _exit_tree) is not resumed; a terrain freed meanwhile gets nothing.
+static func _finish_erosion(plugin_ref: WeakRef, terrain_ref: WeakRef, task: int, result: Array) -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	while not WorkerThreadPool.is_task_completed(task):
+		await tree.process_frame
+	var plugin := plugin_ref.get_ref() as EditorPlugin
+	if plugin == null or plugin.get("_erode_task") != task:
+		return # disabled, which already waited for the task
+	WorkerThreadPool.wait_for_task_completion(task)
+	plugin.set("_erode_task", -1)
+	plugin.set("_eroding", null)
+	var terrain := terrain_ref.get_ref() as GADSTerrain3D
+	if terrain != null and terrain.is_inside_tree() and not result.is_empty() and result[0] != null:
+		var img: Image = result[0]
+		plugin.call("edit_terrain_heights", terrain, "Erode GADS Terrain", func() -> void: terrain.apply_heights(img))
 
 
 ## The mesh the Paint tool paints on [param node]: a GADSMeshInstance3D's source mesh, else its mesh.

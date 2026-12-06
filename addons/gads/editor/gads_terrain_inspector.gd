@@ -16,6 +16,9 @@ const KINDS := ["ridged", "noise", "billow", "craters"]
 
 ## The plugin's edit_terrain_heights(terrain, action name, callable): one undoable action.
 var edit_heights: Callable
+## The plugin's erode_terrain(terrain, params) and is_eroding(terrain): erosion runs there.
+var erode: Callable
+var is_eroding: Callable
 
 
 func _can_handle(object: Object) -> bool:
@@ -26,12 +29,16 @@ func _parse_begin(object: Object) -> void:
 	var panel := ToolPanel.new()
 	panel.terrain = object as GADSTerrain3D
 	panel.edit_heights = edit_heights
+	panel.erode = erode
+	panel.is_eroding = is_eroding
 	add_custom_control(panel)
 
 
 class ToolPanel extends VBoxContainer:
 	var terrain: GADSTerrain3D
 	var edit_heights: Callable
+	var erode: Callable
+	var is_eroding: Callable
 	var _toggle: Button
 	var _row: HBoxContainer
 	var _kind: OptionButton
@@ -151,25 +158,17 @@ class ToolPanel extends VBoxContainer:
 
 	func _on_erode() -> void:
 		var params := {"seed": int(_seed.value)}
-		if GADSProcedural.is_available() and not GADSProcedural.force_gdscript:
-			_edit("Erode GADS Terrain", func() -> void: terrain.erode(params))
-			return
-		# The GDScript erosion takes seconds: on a worker thread, applied (undoably) when done.
-		var button := _erode_button
-		var height := terrain.get_height_image()
-		var p := terrain.erosion_params(params)
-		var result := []
-		var task := WorkerThreadPool.add_task(func() -> void: result.append(GADSProcedural.erode_image(height, p)), false, "GADS terrain erosion")
-		button.disabled = true
-		button.text = "Eroding..."
-		while not WorkerThreadPool.is_task_completed(task):
-			await get_tree().process_frame
-		WorkerThreadPool.wait_for_task_completion(task)
-		button.disabled = false
-		button.text = "Erode"
-		if is_instance_valid(terrain) and not result.is_empty() and result[0] != null:
-			var img: Image = result[0]
-			_edit("Erode GADS Terrain", func() -> void: terrain.apply_heights(img))
+		if erode.is_valid():
+			erode.call(terrain, params) # the plugin runs it (a worker thread without the native library)
+		else:
+			terrain.erode(params)
+
+	func _process(_delta: float) -> void:
+		# While the plugin erodes this terrain (GDScript, seconds), the button says so.
+		var busy: bool = is_eroding.is_valid() and is_eroding.call(terrain)
+		if _erode_button != null and _erode_button.disabled != busy:
+			_erode_button.disabled = busy
+			_erode_button.text = "Eroding..." if busy else "Erode"
 
 	func _on_export() -> void:
 		var dialog := EditorFileDialog.new()

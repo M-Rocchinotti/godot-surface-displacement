@@ -438,16 +438,27 @@ func _run() -> void:
 	await _frames_wait(2)
 	_check(absf(generated_h - sculpted_h) > 1e-3 and absf(undone_h - sculpted_h) < 1e-4 and absf(terrain.get_height(aim) - generated_h) < 1e-4,
 		"Generate replaces the heights, undo and redo")
-	# Erode without the native library (the GDScript erosion, forced): on a worker thread while the
-	# button reads Eroding..., then one undoable action.
+	# Erode without the native library (the GDScript erosion, forced): the plugin runs it on a worker
+	# thread while the button reads Eroding... and the brushes leave the terrain alone; the inspector
+	# panel may go meanwhile (a selection change); the result is one undoable action.
 	var ter_panel = load("res://addons/gads/editor/gads_terrain_inspector.gd").ToolPanel.new()
 	ter_panel.terrain = terrain
 	ter_panel.edit_heights = _sd_plugin.edit_terrain_heights
+	ter_panel.erode = _sd_plugin.erode_terrain
+	ter_panel.is_eroding = _sd_plugin.is_eroding
 	EditorInterface.get_base_control().add_child(ter_panel)
 	await _frames_wait(1)
 	GADSProcedural.force_gdscript = true
 	var before_erode := terrain.get_height_image().get_data()
-	await ter_panel._on_erode()
+	ter_panel._on_erode()
+	await _frames_wait(1)
+	var busy_button: bool = ter_panel._erode_button.disabled and ter_panel._erode_button.text == "Eroding..."
+	GADSSculpt.tool_paint = -1
+	var dab_refused: bool = _sd_plugin._eroding == terrain and not _sd_plugin.sculpt_at(terrain, aim + Vector3(0, 20, 0), Vector3.DOWN)
+	ter_panel.queue_free() # the inspector goes; the erosion carries on in the plugin
+	var wait_start := Time.get_ticks_msec()
+	while _sd_plugin.is_eroding(terrain) and Time.get_ticks_msec() - wait_start < 60000:
+		await _frames_wait(1)
 	GADSProcedural.force_gdscript = false
 	var eroded := terrain.get_height_image().get_data()
 	ur.undo()
@@ -455,9 +466,9 @@ func _run() -> void:
 	var erode_undone := terrain.get_height_image().get_data() == before_erode
 	ur.redo()
 	await _frames_wait(2)
+	_check(busy_button and dab_refused, "while it erodes the button reads Eroding... and the brushes leave the terrain alone")
 	_check(eroded != before_erode and erode_undone and terrain.get_height_image().get_data() == eroded,
-		"Erode without the native library runs on a worker thread and is one undoable action")
-	ter_panel.queue_free()
+		"Erode without the native library runs on a worker thread, outlives the inspector and is one undoable action")
 	# A road (GADSTerrainPath3D's Apply to Terrain, the editor's undo).
 	var road := GADSTerrainPath3D.new()
 	road.name = "Road"
