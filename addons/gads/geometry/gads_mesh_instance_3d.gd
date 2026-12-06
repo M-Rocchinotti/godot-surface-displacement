@@ -941,12 +941,18 @@ func _poll_stream(wait: bool) -> void:
 		_show_stream(loaded)
 
 
-## The camera's distance to the centre of the mesh's bounds (INF without a camera).
+## The nearest camera's distance to the centre of the mesh's bounds (INF without a camera): this
+## node's camera and the manager's extra cameras (see [method GADSManager.get_stream_cameras]).
 func _stream_camera_distance() -> float:
 	var cam := _view_camera_node()
-	if cam == null or source_mesh == null:
+	if source_mesh == null:
 		return INF
-	return cam.global_position.distance_to((global_transform * source_mesh.get_aabb()).get_center())
+	var centre := (global_transform * source_mesh.get_aabb()).get_center()
+	var distance := cam.global_position.distance_to(centre) if cam != null else INF
+	for extra in GADSManager.get_stream_cameras():
+		if is_instance_valid(extra):
+			distance = minf(distance, (extra as Camera3D).global_position.distance_to(centre))
+	return distance
 
 
 ## Shows [param m] (the loaded bake) or, with null, lets the bake go.

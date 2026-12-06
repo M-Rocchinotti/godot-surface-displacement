@@ -287,6 +287,9 @@ var _window_task := -1
 var _window_result := {}
 var _window_center := Vector2.INF
 var _window_side := Vector2(64, 64)
+## The detail field's ground windows around the extra cameras' views (see
+## GADSManager.extra_cameras): camera instance id -> {"camera", "center", "task", "result"}.
+var _view_windows := {}
 var _ground_offset_cache := Vector3.ZERO # the node's world position, for worker threads
 var _body: StaticBody3D
 var _field: GADSDisplacementField3D
@@ -389,7 +392,7 @@ func rebuild() -> void:
 	_build_field()
 	_update_control_map()
 	_update_surface_paint()
-	_window_center = Vector2.INF
+	_invalidate_windows()
 	set_process(is_streaming())
 	_build_ms = (Time.get_ticks_usec() - t0) / 1000.0
 	update_configuration_warnings()
@@ -516,7 +519,12 @@ func get_build_seconds() -> float:
 
 ## Whether streamed chunks are being built on worker threads.
 func is_streaming_busy() -> bool:
-	return not _pending.is_empty() or not _region_loads.is_empty() or _window_task >= 0
+	if not _pending.is_empty() or not _region_loads.is_empty() or _window_task >= 0:
+		return true
+	for w: Dictionary in _view_windows.values():
+		if w["task"] >= 0:
+			return true
+	return false
 
 
 # --- Painting -------------------------------------------------------------------------------------
@@ -1835,7 +1843,7 @@ func _update_ground_region(rect: Rect2i) -> void:
 	if _field == null:
 		return
 	if is_streaming():
-		_window_center = Vector2.INF
+		_invalidate_windows()
 		return
 	var bake := _field.ground_bake
 	if bake == null:
@@ -2778,9 +2786,18 @@ func _process(_delta: float) -> void:
 		return
 	var p := to_local(cam.global_position)
 	var xz := Vector2(p.x, p.z)
-	_update_residency(xz) # sparse: load / free region tiles by distance before chunks read them
-	_update_stream(xz)
+	# Every camera keeps what is near it: this one and the manager's extra cameras (split screen,
+	# a second viewport).
+	var points := PackedVector2Array([xz])
+	for extra in GADSManager.get_stream_cameras():
+		if is_instance_valid(extra) and extra != cam:
+			var q := to_local((extra as Camera3D).global_position)
+			points.append(Vector2(q.x, q.z))
+	_update_residency(points) # sparse: load / free region tiles by distance before chunks read them
+	_update_stream(points)
 	_update_ground_window(xz)
+	if _field != null and (_field.has_views() or not _view_windows.is_empty()):
+		_update_view_windows()
 
 
 func _stream_camera_node() -> Camera3D:
@@ -2805,26 +2822,39 @@ static func _rect_distance(r: Rect2, p: Vector2) -> float:
 	return p.distance_to(p.clamp(r.position, r.end))
 
 
-## Starts the missing chunks within the radius, nearest first, and frees those well beyond it.
-func _update_stream(xz: Vector2) -> void:
+## The distance from [param r] to the nearest of [param points].
+static func _rect_distance_min(r: Rect2, points: PackedVector2Array) -> float:
+	var d := INF
+	for p in points:
+		d = minf(d, _rect_distance(r, p))
+	return d
+
+
+## Starts the missing chunks within the radius of any of [param points] (the cameras, local XZ),
+## nearest first, and frees those well beyond it from all of them.
+func _update_stream(points: PackedVector2Array) -> void:
 	var grid := get_chunk_grid()
 	var side := chunk_quads * _spacing
-	var lo := Vector2i(((xz - Vector2.ONE * stream_radius - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
-	var hi := Vector2i(((xz + Vector2.ONE * stream_radius - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
 	var sparse := _sparse_active()
+	var nearest := {} # key -> distance to the nearest camera
+	for xz in points:
+		var lo := Vector2i(((xz - Vector2.ONE * stream_radius - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
+		var hi := Vector2i(((xz + Vector2.ONE * stream_radius - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
+		for cz in range(lo.y, hi.y + 1):
+			for cx in range(lo.x, hi.x + 1):
+				var key := Vector2i(cx, cz)
+				if _chunk_nodes.has(key) or _pending.has(key):
+					continue
+				# Sparse: a chunk may start only once its region and the neighbour regions its apron
+				# reads into are resident, so its build task finds every texel in the snapshot.
+				if sparse and not _chunk_region_ready(key):
+					continue
+				var d := _rect_distance(_chunk_rect(key), xz)
+				if d <= stream_radius:
+					nearest[key] = minf(nearest.get(key, INF), d)
 	var wanted := []
-	for cz in range(lo.y, hi.y + 1):
-		for cx in range(lo.x, hi.x + 1):
-			var key := Vector2i(cx, cz)
-			if _chunk_nodes.has(key) or _pending.has(key):
-				continue
-			# Sparse: a chunk may start only once its region and the neighbour regions its apron
-			# reads into are resident, so its build task finds every texel in the snapshot.
-			if sparse and not _chunk_region_ready(key):
-				continue
-			var d := _rect_distance(_chunk_rect(key), xz)
-			if d <= stream_radius:
-				wanted.append([d, key])
+	for key: Vector2i in nearest:
+		wanted.append([nearest[key], key])
 	wanted.sort_custom(func(a: Array, b: Array) -> bool: return a[0] < b[0])
 	# One immutable snapshot of the resident tiles for every task started this frame: the build runs
 	# on a worker thread and reads only this, so the main thread may load or free regions meanwhile.
@@ -2840,7 +2870,7 @@ func _update_stream(xz: Vector2) -> void:
 	# rebuild it back and forth.
 	var drop := stream_radius * 1.25 + side
 	for key: Vector2i in _chunk_nodes.keys():
-		if _rect_distance(_chunk_rect(key), xz) > drop:
+		if _rect_distance_min(_chunk_rect(key), points) > drop:
 			var mi: MeshInstance3D = _chunk_nodes[key]
 			_chunks.erase(mi)
 			_chunk_nodes.erase(key)
@@ -2861,28 +2891,29 @@ func _update_stream(xz: Vector2) -> void:
 # main thread; worker build / ground tasks read an immutable snapshot, so a freed region's tile stays
 # alive for any task that still holds it and there is no data race on the store.
 
-## Loads the region tiles the camera needs and frees those it has left. Only the regions a chunk
-## reads (its own plus the neighbours its one-texel apron reaches) are kept, so a chunk can always
-## build from the resident set. [param xz]: the camera in the terrain's local XZ.
-func _update_residency(xz: Vector2) -> void:
+## Loads the region tiles the cameras need and frees those they have all left. Only the regions a
+## chunk reads (its own plus the neighbours its one-texel apron reaches) are kept, so a chunk can
+## always build from the resident set. [param points]: the cameras in the terrain's local XZ.
+func _update_residency(points: PackedVector2Array) -> void:
 	if not _sparse_active():
 		return
 	var grid := get_region_grid()
 	var side := _region_quads * _spacing
 	var drop := stream_radius * 1.25 + side # free past this (hysteresis), as the chunk stream does
 	var reach := drop + side # the search box: the keep distance plus one region for the neighbour ring
-	var lo := Vector2i(((xz - Vector2.ONE * reach - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
-	var hi := Vector2i(((xz + Vector2.ONE * reach - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
 	var in_range := {}
 	var within_drop := {}
-	for cy in range(lo.y, hi.y + 1):
-		for cx in range(lo.x, hi.x + 1):
-			var coord := Vector2i(cx, cy)
-			var d := _rect_distance(_region_local_rect(coord), xz)
-			if d <= stream_radius:
-				in_range[coord] = true
-			if d <= drop:
-				within_drop[coord] = true
+	for xz in points:
+		var lo := Vector2i(((xz - Vector2.ONE * reach - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
+		var hi := Vector2i(((xz + Vector2.ONE * reach - _origin) / side).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
+		for cy in range(lo.y, hi.y + 1):
+			for cx in range(lo.x, hi.x + 1):
+				var coord := Vector2i(cx, cy)
+				var d := _rect_distance(_region_local_rect(coord), xz)
+				if d <= stream_radius:
+					in_range[coord] = true
+				if d <= drop:
+					within_drop[coord] = true
 	# A chunk at a region edge reads one texel into the neighbour region, so a region is needed (and
 	# kept) together with its eight neighbours.
 	var needed := _with_neighbors(in_range, grid)
@@ -3014,6 +3045,12 @@ func _wait_tasks() -> void:
 		WorkerThreadPool.wait_for_task_completion(_window_task)
 		_window_task = -1
 	_window_result = {}
+	for w: Dictionary in _view_windows.values():
+		if w["task"] >= 0:
+			WorkerThreadPool.wait_for_task_completion(w["task"])
+			w["task"] = -1
+			w["result"] = {}
+			w["center"] = Vector2.INF # its result is dropped: made again
 
 
 ## The side (m) of the detail field's ground data around the camera when streaming.
@@ -3039,6 +3076,66 @@ func _update_ground_window(xz: Vector2) -> void:
 	# near regions residency keeps loaded), so it reads tiles rather than the empty whole maps.
 	var snap := _regions.duplicate() if _sparse_active() else {}
 	_window_task = WorkerThreadPool.add_task(_window_job.bind(rect, snap), false, "GADS terrain ground data")
+
+
+## Makes the ground windows again (all cameras').
+func _invalidate_windows() -> void:
+	_window_center = Vector2.INF
+	for w: Dictionary in _view_windows.values():
+		w["center"] = Vector2.INF
+
+
+## A ground window around each extra camera's view of the detail field, as
+## [method _update_ground_window] makes the main one; handed to the field with
+## [method GADSDisplacementField3D.set_view_ground].
+func _update_view_windows() -> void:
+	var cams := {}
+	for cam in _field.get_view_cameras():
+		cams[cam.get_instance_id()] = cam
+	for id: int in _view_windows.keys():
+		if not cams.has(id):
+			var gone: Dictionary = _view_windows[id]
+			if gone["task"] >= 0:
+				WorkerThreadPool.wait_for_task_completion(gone["task"])
+			_view_windows.erase(id)
+	for id: int in cams:
+		var cam: Camera3D = cams[id]
+		if not _view_windows.has(id):
+			_view_windows[id] = {"camera": cam, "center": Vector2.INF, "task": -1, "result": {}}
+		var w: Dictionary = _view_windows[id]
+		if w["task"] >= 0:
+			if not WorkerThreadPool.is_task_completed(w["task"]):
+				continue
+			WorkerThreadPool.wait_for_task_completion(w["task"])
+			w["task"] = -1
+			_mutex.lock()
+			var result: Dictionary = w["result"]
+			w["result"] = {}
+			_mutex.unlock()
+			if result.get("bake") != null:
+				_field.set_view_ground(cam, result["bake"], result["lift"])
+		# Sparse: not while region tiles are loading (a camera that just came may be waiting for its
+		# own), so the window reads them rather than the flat default.
+		if _sparse_active() and not _region_loads.is_empty():
+			continue
+		var p := to_local(cam.global_position)
+		var xz := Vector2(p.x, p.z)
+		var side := _ground_window_size()
+		var center: Vector2 = w["center"]
+		if center != Vector2.INF and xz.distance_to(center) < side.x * 0.25:
+			continue
+		w["center"] = xz
+		_ground_offset_cache = global_position
+		var snap := _regions.duplicate() if _sparse_active() else {}
+		w["task"] = WorkerThreadPool.add_task(_view_window_job.bind(Rect2(xz - side * 0.5, side), snap, w), false, "GADS terrain ground data")
+
+
+func _view_window_job(rect: Rect2, store: Dictionary, w: Dictionary) -> void:
+	var bake := make_ground_bake(rect, store)
+	var lift := clampf(ground_data_error(rect, store) + 0.002, 0.002, 0.1)
+	_mutex.lock()
+	w["result"] = {"bake": bake, "lift": lift}
+	_mutex.unlock()
 
 
 func _window_job(rect: Rect2, store := {}) -> void:

@@ -124,6 +124,16 @@ var _flat_height := NAN
 var _height_range := Vector2(-1.0, 1.0)
 var _origin := Vector3.ZERO
 var _params_version := 0
+## Extra cameras' views, handed over by GADSManager (see [method set_views]).
+var _main_layer := 0
+var _view_config: Array[Dictionary] = []
+var _view_levels := 2
+var _views_dirty := false
+## camera instance id -> {"camera", "mesh", "material", "levels", "synced", "version", "ground_serial"}
+var _views := {}
+## camera instance id -> {"bake", "texture", "lift", "serial"}: a view's own ground (see [method set_view_ground]).
+var _view_grounds := {}
+var _view_ground_serial := 0
 
 
 func _enter_tree() -> void:
@@ -248,32 +258,33 @@ func get_quality() -> GADSMaterials.Quality:
 	return _quality
 
 
-## Half the side of the outermost ring (m): how far the geometry reaches from the camera.
-func get_reach() -> float:
-	return resolution / 2.0 * pow(2.0, levels - 1) * base_spacing
+## Half the side of the outermost ring (m): how far the geometry reaches from the camera. With
+## [param lv] (rings; 0: [member levels]) for a grid of that many rings, as an extra camera's.
+func get_reach(lv := 0) -> float:
+	return resolution / 2.0 * pow(2.0, _lv(lv) - 1) * base_spacing
 
 
 ## The grid's snapping step (m): its origin moves in multiples of this, so every ring's vertices
 ## stay on the same world positions.
-func get_snap() -> float:
-	return pow(2.0, levels) * base_spacing
+func get_snap(lv := 0) -> float:
+	return pow(2.0, _lv(lv)) * base_spacing
 
 
 ## Where the relief fades out: (start, end) distance from the camera (m).
-func get_fade_range() -> Vector2:
-	var reach := get_reach()
-	var fade_end := reach - get_snap() * 0.5 - base_spacing * pow(2.0, levels - 1)
+func get_fade_range(lv := 0) -> Vector2:
+	var reach := get_reach(lv)
+	var fade_end := reach - get_snap(lv) * 0.5 - base_spacing * pow(2.0, _lv(lv) - 1)
 	return Vector2(fade_end - fade_band * reach, fade_end)
 
 
 ## Morph range (start, end) in metres of ring [param k]; see the shader header. The last ring
 ## does not morph.
-func get_morph_range(k: int) -> Vector2:
-	if k >= levels - 1:
+func get_morph_range(k: int, lv := 0) -> Vector2:
+	if k >= _lv(lv) - 1:
 		return Vector2(1e9, 1e9 + 1.0)
 	var spacing := base_spacing * pow(2.0, k)
 	var outer := resolution / 2.0 * spacing
-	var delta := get_snap() * 0.5
+	var delta := get_snap(lv) * 0.5
 	var end := outer - delta - spacing
 	var start := end - 0.3 * outer
 	if k > 0:
@@ -282,9 +293,13 @@ func get_morph_range(k: int) -> Vector2:
 
 
 ## The snapped world origin of the lattice for camera position [param p].
-func snapped_origin(p: Vector3) -> Vector3:
-	var snap := get_snap()
+func snapped_origin(p: Vector3, lv := 0) -> Vector3:
+	var snap := get_snap(lv)
 	return Vector3(floorf(p.x / snap + 0.5) * snap, 0.0, floorf(p.z / snap + 0.5) * snap)
+
+
+func _lv(lv: int) -> int:
+	return levels if lv <= 0 else lv
 
 
 ## The height (world y, m) of the relief this field draws at [param world_position]'s x and z,
@@ -515,16 +530,23 @@ func _process(_delta: float) -> void:
 		# The flat ground follows the node.
 		_ground_dirty = true
 	var cam := _find_camera()
-	if cam == null:
-		return
-	var p := cam.global_position
-	if _params_dirty:
-		_params_dirty = false
-		_apply_params()
-	_origin = snapped_origin(p)
-	_mesh_instance.global_transform = Transform3D(Basis.IDENTITY, _origin)
-	_material.set_shader_parameter("field_origin", _origin)
-	_material.set_shader_parameter("field_camera", p)
+	if cam != null:
+		var p := cam.global_position
+		if _params_dirty:
+			_params_dirty = false
+			_apply_params()
+		_origin = snapped_origin(p)
+		_mesh_instance.global_transform = Transform3D(Basis.IDENTITY, _origin)
+		_material.set_shader_parameter("field_origin", _origin)
+		_material.set_shader_parameter("field_camera", p)
+	# Nothing to do with one camera (no views were ever handed over).
+	if _views_dirty or not _views.is_empty():
+		_update_views()
+
+
+## The camera the field follows: [member camera], else the viewport's (the editor's in the editor).
+func get_camera() -> Camera3D:
+	return _find_camera()
 
 
 func _find_camera() -> Camera3D:
@@ -537,6 +559,175 @@ func _find_camera() -> Camera3D:
 			return vp.get_camera_3d() if vp != null else null
 		return null
 	return get_viewport().get_camera_3d() if get_viewport() != null else null
+
+
+# --- Extra cameras ------------------------------------------------------------------------------
+
+## Set by [GADSManager] (its extra cameras): [param main_layer] is the render layer of the field's
+## own mesh while there are extra cameras (0: the default layer); each of [param views]
+## ({"camera": Camera3D, "layer": int}) gets a copy of the field around that camera on that layer,
+## of at most [param view_levels] rings. Empty [param views] removes the copies.
+func set_views(main_layer: int, views: Array[Dictionary], view_levels := 2) -> void:
+	_main_layer = main_layer
+	_view_config = views
+	_view_levels = view_levels
+	_views_dirty = true
+
+
+## Whether extra cameras have views of the field now.
+func has_views() -> bool:
+	return not _views.is_empty()
+
+
+## The cameras that have a view of their own now.
+func get_view_cameras() -> Array[Camera3D]:
+	var out: Array[Camera3D] = []
+	for v: Dictionary in _views.values():
+		out.append(v["camera"])
+	return out
+
+
+## The mesh instance drawing [param cam]'s view (null: none).
+func get_view_mesh_instance(cam: Camera3D) -> MeshInstance3D:
+	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	return v.get("mesh")
+
+
+## The material of [param cam]'s view: the field's own parameters, with the view's grid and ground.
+func get_view_material(cam: Camera3D) -> ShaderMaterial:
+	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	return v.get("material")
+
+
+## Grows when the parameters of [param cam]'s view material change (as [method
+## get_parameters_version] for the field's own); -1 without a view.
+func get_view_parameters_version(cam: Camera3D) -> int:
+	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	return v.get("version", -1)
+
+
+## The rings of [param cam]'s view (0: none).
+func get_view_levels(cam: Camera3D) -> int:
+	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	return v.get("levels", 0)
+
+
+## The render layer of the field's own mesh while there are views (0: none).
+func get_main_layer() -> int:
+	return _main_layer
+
+
+## Gives [param cam]'s view its own ground ([param bake]; null: the field's [member ground_bake])
+## and [param lift_m] (negative: the field's [member lift]). GADSTerrain3D streams a ground window
+## around each extra camera this way.
+func set_view_ground(cam: Camera3D, bake: GADSGroundBake, lift_m := -1.0) -> void:
+	if cam == null:
+		return
+	var id := cam.get_instance_id()
+	if bake == null:
+		_view_grounds.erase(id)
+	else:
+		var tex := ImageTexture.create_from_image(bake.data) if bake.data != null else null
+		_view_ground_serial += 1
+		_view_grounds[id] = {"bake": bake, "texture": tex, "lift": lift_m, "serial": _view_ground_serial}
+
+
+## The ground [method set_view_ground] gave [param cam]'s view (null: none).
+func get_view_ground(cam: Camera3D) -> GADSGroundBake:
+	var g: Dictionary = _view_grounds.get(cam.get_instance_id() if cam != null else 0, {})
+	return g.get("bake")
+
+
+func _update_views() -> void:
+	_views_dirty = false
+	var main_layers := _main_layer if _main_layer != 0 else 1
+	if _mesh_instance.layers != main_layers:
+		_mesh_instance.layers = main_layers
+	var wanted := {}
+	for cfg in _view_config:
+		var cam = cfg.get("camera")
+		if is_instance_valid(cam) and cam != _find_camera():
+			wanted[(cam as Camera3D).get_instance_id()] = cfg
+	for id: int in _views.keys():
+		if not wanted.has(id):
+			(_views[id]["mesh"] as Node).queue_free()
+			_views.erase(id)
+			_view_grounds.erase(id)
+	for id: int in wanted:
+		var cfg: Dictionary = wanted[id]
+		var cam: Camera3D = cfg["camera"]
+		if not _views.has(id):
+			_views[id] = _make_view(cam)
+		_update_view(_views[id], cfg)
+
+
+func _make_view(cam: Camera3D) -> Dictionary:
+	var mat := _material.duplicate() as ShaderMaterial
+	var mi := MeshInstance3D.new()
+	mi.name = "FieldView"
+	mi.top_level = true
+	mi.material_override = mat
+	add_child(mi, false, Node.INTERNAL_MODE_BACK)
+	return {"camera": cam, "mesh": mi, "material": mat, "levels": 0, "synced": -1, "version": 0, "ground_serial": -1}
+
+
+func _update_view(v: Dictionary, cfg: Dictionary) -> void:
+	var mi: MeshInstance3D = v["mesh"]
+	var mat: ShaderMaterial = v["material"]
+	var lv := mini(levels, maxi(_view_levels, 2))
+	if v["levels"] != lv or mi.mesh == null:
+		v["levels"] = lv
+		mi.mesh = build_mesh(lv, resolution)
+		v["synced"] = -1
+	var layer: int = cfg.get("layer", 1)
+	if mi.layers != layer:
+		mi.layers = layer
+	mi.visible = _mesh_instance.visible
+	mi.cast_shadow = _mesh_instance.cast_shadow
+	if mat.shader != _material.shader:
+		mat.shader = _material.shader
+	var ground: Dictionary = _view_grounds.get((v["camera"] as Camera3D).get_instance_id(), {})
+	if v["synced"] != _params_version or v["ground_serial"] != ground.get("serial", 0):
+		_sync_view(v, ground)
+	var p := (v["camera"] as Camera3D).global_position
+	var origin := snapped_origin(p, lv)
+	mi.global_transform = Transform3D(Basis.IDENTITY, origin)
+	mat.set_shader_parameter("field_origin", origin)
+	mat.set_shader_parameter("field_camera", p)
+
+
+## Copies the field's parameters into a view's material (only when they changed), then the view's
+## own: its grid's morph and fade for its rings, its ground.
+func _sync_view(v: Dictionary, ground: Dictionary) -> void:
+	var mat: ShaderMaterial = v["material"]
+	var lv: int = v["levels"]
+	for u: Dictionary in _material.shader.get_shader_uniform_list():
+		var param: String = u["name"]
+		if param != "field_origin" and param != "field_camera":
+			mat.set_shader_parameter(param, _material.get_shader_parameter(param))
+	var morph: Array[Vector4] = []
+	for k in MAX_LEVELS:
+		var r := get_morph_range(k, lv) if k < lv else Vector2(1e9, 1e9 + 1.0)
+		morph.append(Vector4(r.x, r.y, 0.0, 0.0))
+	mat.set_shader_parameter("level_morph", morph)
+	mat.set_shader_parameter("amp_fade", get_fade_range(lv))
+	var height_range := _height_range
+	var bake: GADSGroundBake = ground.get("bake")
+	if bake != null and bake.data != null:
+		mat.set_shader_parameter("ground_mode", 1)
+		mat.set_shader_parameter("ground_data", ground["texture"])
+		mat.set_shader_parameter("ground_rect", Vector4(bake.origin.x, bake.origin.y, bake.texel_size, 0.0))
+		mat.set_shader_parameter("ground_decode", Vector4(bake.height_min, bake.height_range, bake.step_limit, 0.0))
+		height_range = bake.get_height_range()
+		if float(ground["lift"]) >= 0.0:
+			mat.set_shader_parameter("lift", ground["lift"])
+	var push := _push_down()
+	var reach := get_reach(lv)
+	(v["mesh"] as MeshInstance3D).custom_aabb = AABB(Vector3(-reach, height_range.x - push - 0.1, -reach),
+			Vector3(2.0 * reach, height_range.y - height_range.x + push + _max_amp() + 0.2, 2.0 * reach))
+	v["synced"] = _params_version
+	v["ground_serial"] = ground.get("serial", 0)
+	v["version"] = int(v["version"]) + 1
 
 
 func _field_shader(quality: GADSMaterials.Quality) -> Shader:
