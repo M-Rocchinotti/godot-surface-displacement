@@ -328,10 +328,10 @@ func test_layered() -> void:
 			{"height_m": 0.04, "uv_scale": Vector2(2, 2)}, GADSMaterials.Quality.POM_SELF_SHADOW)
 	var layered := GADSMaterials.combine_layers([plain])
 	var sources: Dictionary = layered.get_meta(&"gads_layer_sources", {})
-	check((layered.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+	check((layered.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == 1
 			and (sources["height"] as Array)[0] == plain.get_shader_parameter("height_texture")
 			and (sources["albedo"] as Array)[0] == plain.get_shader_parameter("albedo_texture"),
-			"a layered material carries the main layer as slice 0 of each array (%d slices)" % (GADSMaterials.LAYERED_LAYERS + 1))
+			"a layered material carries the main layer as slice 0 of each array (no extra layer: 1 slice)")
 	var plain_img := await _render_lit_plane(plain, false)
 	var layered_img := await _render_lit_plane(layered, false)
 	var d_main := _mean_difference(plain_img, layered_img)
@@ -348,7 +348,7 @@ func test_layered() -> void:
 		after.append(GADSMaterials.needs_layer_upgrade(old)))
 	var d_old := _mean_difference(plain_img, old_img)
 	print("  pre-1.1 layered material after GADS.surface(): mean difference %.5f" % d_old)
-	check(needed and after == [false] and (old.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+	check(needed and after == [false] and (old.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == 1
 			and d_old < 0.003, "GADS.surface() upgrades a pre-1.1 layered material on a plain MeshInstance3D; it draws slice 0 = main (%.5f)" % d_old)
 	# set_texture() on a material not upgraded yet upgrades it first, then sets slice 0.
 	var old2 := _old_layout(layered, plain)

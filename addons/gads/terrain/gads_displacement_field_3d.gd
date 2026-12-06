@@ -888,10 +888,16 @@ func _apply_layers() -> void:
 			_forget_height_image(tex)
 	# One array texture per channel (see GADSMaterials.build_layer_array): the shader samples all
 	# layers through a single texture unit, staying within the Compatibility 16-unit limit. Height
-	# keeps float precision (FORMAT_RF); the others are colour (FORMAT_RGBA8). Each slice keeps the
-	# source's imported mip chain, so the array's smaller levels match the per-material textures the
-	# field blends into (a plain regenerate flattened the normal mips and brightened the field).
-	_set_param("layer_height", _layer_array("height", heights, Image.FORMAT_RF, Color(0, 0, 0, 0)))
+	# is half float (FORMAT_RH); the others keep the sources' VRAM compression where they share one,
+	# else are FORMAT_RGBA8. Each slice keeps the source's imported mip chain, so the array's smaller
+	# levels match the per-material textures the field blends into (a plain regenerate flattened the
+	# normal mips and brightened the field). One slice per layer in use (the shaders skip
+	# i >= layer_count); the same sources as the terrain's layered material give the same arrays.
+	heights = heights.slice(0, maxi(count, 1))
+	albedos = albedos.slice(0, maxi(count, 1))
+	normals = normals.slice(0, maxi(count, 1))
+	orms = orms.slice(0, maxi(count, 1))
+	_set_param("layer_height", _layer_array("height", heights, Image.FORMAT_RH, Color(0, 0, 0, 0)))
 	_set_param("layer_albedo", _layer_array("albedo", albedos, Image.FORMAT_RGBA8, Color(1, 1, 1, 1)))
 	_set_param("layer_normal", _layer_array("normal", normals, Image.FORMAT_RGBA8, Color(0.5, 0.5, 1, 1)))
 	_set_param("layer_orm", _layer_array("orm", orms, Image.FORMAT_RGBA8, Color(1, 1, 1, 1)))

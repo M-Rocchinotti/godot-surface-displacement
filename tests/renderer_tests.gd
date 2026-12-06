@@ -28,6 +28,7 @@ func _run() -> void:
 	_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	root.add_child(_viewport)
 	await _test_variants()
+	await _test_layered_arrays()
 	await _test_baked()
 	await _test_depth_write()
 	await _test_deformation()
@@ -120,6 +121,43 @@ func _test_variants() -> void:
 ## renderer GADSMeshInstance3D also carries the baked flag on a per-mesh material (gads_baked_u) for
 ## material_override; a material on the mesh's surface relies on the instance uniform, which Godot
 ## 4.7.2's OpenGL honours (checked here with the cost view: no parallax march on the baked mesh).
+## A layered material from the demo's imported (VRAM-compressed) maps keeps them compressed in its
+## texture arrays, half-float heights included, and draws its main layer like the plain material on
+## this renderer.
+func _test_layered_arrays() -> void:
+	print("\n== compressed layer arrays draw")
+	var plain := Builder.ground_material("forest_ground_04")
+	var layered := GADSMaterials.combine_layers([plain]) # the main layer alone, to compare with plain
+	var albedo := (layered.get_shader_parameter("layer_albedo") as Texture2DArray).get_layer_data(0)
+	var height := (layered.get_shader_parameter("layer_height") as Texture2DArray).get_layer_data(0)
+	var means := []
+	for m: ShaderMaterial in [plain, layered]:
+		var scene := _scene()
+		var cam := Camera3D.new()
+		scene.add_child(cam)
+		cam.look_at_from_position(Vector3(0, 3, 3), Vector3(0, 0, 0))
+		cam.current = true
+		var sun := DirectionalLight3D.new()
+		sun.rotation_degrees = Vector3(-50, 30, 0)
+		scene.add_child(sun)
+		var mi := MeshInstance3D.new()
+		mi.mesh = PlaneMesh.new()
+		mi.mesh.size = Vector2(8, 8)
+		mi.material_override = m
+		scene.add_child(mi)
+		for i in 5:
+			await process_frame
+		var img := await _capture()
+		var sum := 0.0
+		for y in range(0, SIZE.y, 4):
+			for x in range(0, SIZE.x, 4):
+				sum += img.get_pixel(x, y).get_luminance()
+		means.append(sum / ((SIZE.y / 4) * (SIZE.x / 4)))
+	print("  arrays: albedo format %d, height format %d; mean luminance plain %.4f, layered %.4f" % [albedo.get_format(), height.get_format(), means[0], means[1]])
+	check(albedo.is_compressed() and height.get_format() == Image.FORMAT_RH and means[1] > 0.05 and absf(means[0] - means[1]) < 0.01,
+		"a layered material's compressed arrays draw its main layer like the plain material")
+
+
 func _test_baked() -> void:
 	print("\n== baked mesh shades on this renderer")
 	if not GADSMeshBaker.is_available():

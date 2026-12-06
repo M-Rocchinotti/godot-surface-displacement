@@ -127,7 +127,8 @@ func _check_main_layer_slice(mat: ShaderMaterial, grass: ShaderMaterial, rock: S
 	var height_arr := mat.get_shader_parameter("layer_height") as Texture2DArray
 	var grass_h := (grass.get_shader_parameter("height_texture") as Texture2D).get_image()
 	var slice0 := height_arr.get_layer_data(0)
-	check(height_arr.get_layers() == GADSMaterials.LAYERED_LAYERS + 1 and slice0 != null
+	# Grass and two extra layers: one slice each (unused layer slots get none).
+	check(height_arr.get_layers() == 3 and slice0 != null
 		and is_equal_approx(slice0.get_pixel(5, 7).r, grass_h.get_pixel(5, 7).r)
 		and is_equal_approx(height_arr.get_layer_data(1).get_pixel(5, 7).r, (rock.get_shader_parameter("height_texture") as Texture2D).get_image().get_pixel(5, 7).r),
 		"slice 0 of each layer array is the main layer, slice 1 the first extra layer")
@@ -137,9 +138,9 @@ func _check_main_layer_slice(mat: ShaderMaterial, grass: ShaderMaterial, rock: S
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	var back_h := GADSMaterials.get_texture(back, "height_texture")
 	check(back.get_shader_parameter("height_texture") == null and back_h != null and back_h.get_width() == grass_h.get_width()
-		and (back.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+		and (back.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == 3
 		and GADSMeshBaker.displacement_of(back).get("texture") == back_h,
-		"a saved layered material keeps its main maps (as layer sources) and its 4-slice arrays")
+		"a saved layered material keeps its main maps (as layer sources) and its 3-slice arrays")
 	check(not GADSMaterials.upgrade_layered(mat), "a material in the current layout is not upgraded")
 	# The pre-1c layout: arrays of the extra layers only, the main maps as separate parameters.
 	var old := mat.duplicate() as ShaderMaterial
@@ -153,7 +154,7 @@ func _check_main_layer_slice(mat: ShaderMaterial, grass: ShaderMaterial, rock: S
 		old.set_shader_parameter(spec[0], grass.get_shader_parameter(spec[0])) # loaded from the old save
 	check(GADSMaterials.upgrade_layered(old), "a layered material in the pre-1c layout is upgraded")
 	var up := old.get_shader_parameter("layer_height") as Texture2DArray
-	check(up.get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+	check(up.get_layers() == 3
 		and is_equal_approx(up.get_layer_data(0).get_pixel(5, 7).r, grass_h.get_pixel(5, 7).r)
 		and is_equal_approx(up.get_layer_data(1).get_pixel(5, 7).r, height_arr.get_layer_data(1).get_pixel(5, 7).r)
 		and GADSMaterials.get_texture(old, "height_texture") == grass.get_shader_parameter("height_texture"),

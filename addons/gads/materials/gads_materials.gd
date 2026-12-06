@@ -360,8 +360,20 @@ const LAYER_CHANNELS := {
 	"albedo": ["albedo_texture", Image.FORMAT_RGBA8, Color(1, 1, 1, 1)],
 	"normal": ["normal_texture", Image.FORMAT_RGBA8, Color(0.5, 0.5, 1, 1)],
 	"orm": ["orm_texture", Image.FORMAT_RGBA8, Color(1, 1, 1, 1)],
-	"height": ["height_texture", Image.FORMAT_RF, Color(1, 1, 1, 1)],
+	"height": ["height_texture", Image.FORMAT_RH, Color(1, 1, 1, 1)],
 }
+
+
+## How many slices [param material]'s layer arrays need: the main layer and every extra layer up to
+## the last one in use (layer_amount above 0); unused slots after it get no slice (the shaders skip a
+## layer whose amount is 0, so they never sample one).
+static func _used_slices(amount: Variant) -> int:
+	var n := 1
+	if amount is PackedFloat32Array or amount is Array:
+		for i in mini(amount.size(), LAYERED_LAYERS):
+			if float(amount[i]) > 0.0:
+				n = i + 2
+	return n
 
 
 ## A texture parameter of a GADS material ("albedo_texture", "height_texture", ...), or null. A
@@ -397,7 +409,8 @@ static func set_texture(material: ShaderMaterial, name: String, texture: Texture
 			list.resize(LAYERED_LAYERS + 1)
 			list[0] = texture
 			sources[channel] = list
-			material.set_shader_parameter("layer_" + channel, build_layer_array(list, LAYER_CHANNELS[channel][1], LAYER_CHANNELS[channel][2]))
+			var used := _used_slices(material.get_shader_parameter("layer_amount"))
+			material.set_shader_parameter("layer_" + channel, build_layer_array(list.slice(0, used), LAYER_CHANNELS[channel][1], LAYER_CHANNELS[channel][2]))
 			material.set_meta(&"gads_layer_sources", sources)
 			return
 
@@ -433,6 +446,7 @@ static func upgrade_layered(material: ShaderMaterial) -> bool:
 	if not needs_layer_upgrade(material):
 		return false
 	var sources := {}
+	var used := _used_slices(material.get_shader_parameter("layer_amount"))
 	for channel: String in LAYER_CHANNELS:
 		var spec: Array = LAYER_CHANNELS[channel]
 		var list: Array[Texture2D] = [material.get_shader_parameter(spec[0]) as Texture2D]
@@ -441,7 +455,7 @@ static func upgrade_layered(material: ShaderMaterial) -> bool:
 			var img: Image = arr.get_layer_data(i) if arr != null and i < arr.get_layers() else null
 			list.append(ImageTexture.create_from_image(img) if img != null and not img.is_empty() else null)
 		sources[channel] = list
-		material.set_shader_parameter("layer_" + channel, build_layer_array(list, spec[1], spec[2]))
+		material.set_shader_parameter("layer_" + channel, build_layer_array(list.slice(0, used), spec[1], spec[2]))
 	material.set_meta(&"gads_layer_sources", sources)
 	return true
 
@@ -486,9 +500,10 @@ static func _apply_layer_arrays(material: ShaderMaterial, layers: Array) -> void
 		normal_strength.append(float(layer.get("normal_strength", LAYER_PARAMETER_DEFAULTS["normal_strength"])))
 		tint.append(_layer_tint_vec4(layer.get("tint", Color.WHITE)))
 	var sources := {"albedo": albedos, "normal": normals, "orm": orms, "height": heights}
+	var used := _used_slices(amount)
 	for channel: String in LAYER_CHANNELS:
 		var spec: Array = LAYER_CHANNELS[channel]
-		material.set_shader_parameter("layer_" + channel, build_layer_array(sources[channel], spec[1], spec[2]))
+		material.set_shader_parameter("layer_" + channel, build_layer_array((sources[channel] as Array).slice(0, used), spec[1], spec[2]))
 	material.set_shader_parameter("layer_height_m", height_m)
 	material.set_shader_parameter("layer_scale", scale)
 	material.set_shader_parameter("layer_mask_channel", mask_channel)
@@ -524,31 +539,158 @@ static func _layer_tint_vec4(value: Variant) -> Vector4:
 ## (sRGB albedo averaged in the stored space, normal maps renormalised), and regenerating them here
 ## with a plain [method Image.generate_mipmaps] flattened the normals and brightened the field. Mips
 ## are only (re)built for a fill slice or a layer resized to the common resolution, where none carry.
+##
+## Memory: where every source is VRAM-compressed in one format (the imported desktop S3TC / BPTC or
+## mobile ETC2 / ASTC textures), the array keeps that format: a slice already at the array's size is
+## the source's own data (bit for bit what the plain texture draws, mips included), and a resized or
+## empty one is compressed the same way. Where that cannot be done -- mixed formats, or no compressor
+## (exported games have none; they keep the sources' format only when every slice can pass through)
+## -- the slices are [param format] as before. Height is [constant Image.FORMAT_RH] (half float:
+## the imported height maps' own format, filterable on every renderer, unlike 32-bit float on GLES3 /
+## WebGL2), or [constant Image.FORMAT_RF] where a source is a 32-bit float map. Arrays are shared: the same sources, format, fill and size give the same
+## [Texture2DArray] (a material and its field, terrains with the same layers) while anything uses it;
+## a source texture that changes ([signal Resource.changed]) is read again next time.
 static func build_layer_array(textures: Array, format: Image.Format, fill: Color, max_size := LAYER_ARRAY_MAX_SIZE) -> Texture2DArray:
+	var key: Array = [format, max_size]
+	var has_fill := false
+	for tex in textures:
+		key.append((tex as Texture2D).get_instance_id() if tex is Texture2D else 0)
+		has_fill = has_fill or not tex is Texture2D
+	if has_fill:
+		key.append(fill)
+	var hit: WeakRef = _layer_arrays.get(key)
+	var cached: Texture2DArray = hit.get_ref() if hit != null else null
+	if cached != null:
+		return cached
+	var array := _make_layer_array(textures, format, fill, max_size)
+	for k: Array in _layer_arrays.keys():
+		if (_layer_arrays[k] as WeakRef).get_ref() == null:
+			_layer_arrays.erase(k)
+	_layer_arrays[key] = weakref(array)
+	for tex in textures:
+		if tex is Texture2D and not _layer_watched.has((tex as Texture2D).get_instance_id()):
+			_layer_watched[(tex as Texture2D).get_instance_id()] = true
+			(tex as Texture2D).changed.connect(_forget_layer_source.bind((tex as Texture2D).get_instance_id()))
+	return array
+
+
+# Layer arrays by [format, max size, source instance ids..., fill if a slice is empty] -> WeakRef.
+static var _layer_arrays := {}
+# Source textures whose changed signal drops the arrays built from them (instance id -> true).
+static var _layer_watched := {}
+
+
+static func _forget_layer_source(id: int) -> void:
+	for k: Array in _layer_arrays.keys():
+		if k.slice(2).has(id):
+			_layer_arrays.erase(k)
+
+
+static func _make_layer_array(textures: Array, format: Image.Format, fill: Color, max_size: int) -> Texture2DArray:
+	var sources: Array[Image] = []
 	var size := 4
 	for tex in textures:
-		if tex is Texture2D:
-			size = maxi(size, maxi((tex as Texture2D).get_width(), (tex as Texture2D).get_height()))
-	size = mini(size, max_size)
-	var images: Array[Image] = []
-	for tex in textures:
 		var img: Image = (tex as Texture2D).get_image() if tex is Texture2D else null
+		if img != null and img.is_empty():
+			img = null
+		sources.append(img)
+		if img != null:
+			size = maxi(size, maxi(img.get_width(), img.get_height()))
+	size = mini(size, max_size)
+	if format == Image.FORMAT_RH:
+		# Half float holds what 8- and 16-bit sources store; a 32-bit float height map (an imported
+		# R16, a generated map) keeps its precision as before.
+		for img in sources:
+			if img != null and img.get_format() in [Image.FORMAT_RF, Image.FORMAT_RGF, Image.FORMAT_RGBF, Image.FORMAT_RGBAF]:
+				format = Image.FORMAT_RF
+				break
+	# The sources' common compressed format (-1: none, or they differ).
+	var native := -1
+	for img in sources:
 		if img == null:
-			img = Image.create(size, size, false, format)
-			img.fill(fill)
-		else:
-			img = img.duplicate()
-			if img.is_compressed():
-				img.decompress()
-			img.convert(format)
-			if img.get_width() != size or img.get_height() != size:
-				img.resize(size, size, Image.INTERPOLATE_LANCZOS)  # drops any imported mips
-		if not img.has_mipmaps():
-			img.generate_mipmaps()
-		images.append(img)
+			continue
+		if not img.is_compressed() or (native != -1 and img.get_format() != native):
+			native = -1
+			break
+		native = img.get_format()
+	if native != -1 and format != Image.FORMAT_RH and format != Image.FORMAT_RF:
+		var images := _compressed_slices(sources, native, size, fill)
+		if not images.is_empty():
+			var compressed := Texture2DArray.new()
+			if compressed.create_from_images(images) == OK:
+				return compressed
+	var plain: Array[Image] = []
+	for img in sources:
+		plain.append(_plain_slice(img, format, size, fill))
 	var array := Texture2DArray.new()
-	array.create_from_images(images)
+	array.create_from_images(plain)
 	return array
+
+
+## One uncompressed slice of [param format] at [param size] with mips: [param img] converted (its
+## imported mip chain kept when it is at the size), or a [param fill] slice for null.
+static func _plain_slice(img: Image, format: Image.Format, size: int, fill: Color) -> Image:
+	if img == null:
+		var empty := Image.create(size, size, false, format)
+		empty.fill(fill)
+		empty.generate_mipmaps()
+		return empty
+	img = img.duplicate()
+	if img.is_compressed():
+		img.decompress()
+	if img.get_width() != size or img.get_height() != size:
+		# Resized (and its mips made) at full precision, then stored in the array's format.
+		img.convert(Image.FORMAT_RF if format == Image.FORMAT_RH else format)
+		img.resize(size, size, Image.INTERPOLATE_LANCZOS) # drops any imported mips
+	if not img.has_mipmaps():
+		img.generate_mipmaps()
+	img.convert(format)
+	return img
+
+
+## The slices in [param native] (a VRAM-compressed format every source has): a source at
+## [param size] with mips as it is, the others resized / filled and compressed alike. Empty when one
+## cannot be (no compressor, or it would not decode to the fill exactly).
+static func _compressed_slices(sources: Array[Image], native: Image.Format, size: int, fill: Color) -> Array[Image]:
+	var mode := _compress_mode(native)
+	var out: Array[Image] = []
+	if mode < 0:
+		return out
+	var normal := native in [Image.FORMAT_RGTC_RG, Image.FORMAT_ETC2_RG11, Image.FORMAT_ETC2_RG11S]
+	var astc := Image.ASTC_FORMAT_8x8 if native in [Image.FORMAT_ASTC_8x8, Image.FORMAT_ASTC_8x8_HDR] else Image.ASTC_FORMAT_4x4
+	for img in sources:
+		if img != null and img.get_width() == size and img.get_height() == size and img.has_mipmaps():
+			out.append(img)
+			continue
+		var slice := _plain_slice(img, Image.FORMAT_RGBA8, size, fill)
+		if slice.compress(mode, Image.COMPRESS_SOURCE_NORMAL if normal else Image.COMPRESS_SOURCE_GENERIC, astc) != OK \
+				or slice.get_format() != native:
+			return [] as Array[Image]
+		if img == null:
+			var check := slice.duplicate() as Image
+			check.decompress()
+			var c := check.get_pixel(0, 0)
+			if absf(c.r - fill.r) > 0.6 / 255.0 or absf(c.g - fill.g) > 0.6 / 255.0 or (not normal and absf(c.b - fill.b) > 0.6 / 255.0):
+				return [] as Array[Image] # e.g. a flat normal in 5:6:5 bits: keep the exact fill uncompressed
+		out.append(slice)
+	return out
+
+
+## The Image.CompressMode that makes [param format], or -1.
+static func _compress_mode(format: Image.Format) -> int:
+	match format:
+		Image.FORMAT_DXT1, Image.FORMAT_DXT3, Image.FORMAT_DXT5, Image.FORMAT_RGTC_R, Image.FORMAT_RGTC_RG:
+			return Image.COMPRESS_S3TC
+		Image.FORMAT_BPTC_RGBA, Image.FORMAT_BPTC_RGBF, Image.FORMAT_BPTC_RGBFU:
+			return Image.COMPRESS_BPTC
+		Image.FORMAT_ETC:
+			return Image.COMPRESS_ETC
+		Image.FORMAT_ETC2_R11, Image.FORMAT_ETC2_R11S, Image.FORMAT_ETC2_RG11, Image.FORMAT_ETC2_RG11S, Image.FORMAT_ETC2_RGB8, \
+				Image.FORMAT_ETC2_RGBA8, Image.FORMAT_ETC2_RGB8A1, Image.FORMAT_ETC2_RA_AS_RG:
+			return Image.COMPRESS_ETC2
+		Image.FORMAT_ASTC_4x4, Image.FORMAT_ASTC_4x4_HDR, Image.FORMAT_ASTC_8x8, Image.FORMAT_ASTC_8x8_HDR:
+			return Image.COMPRESS_ASTC
+	return -1
 
 
 ## A material from a texture folder written by tools/prepare_textures.py: <dir>/<id>_albedo.jpg,

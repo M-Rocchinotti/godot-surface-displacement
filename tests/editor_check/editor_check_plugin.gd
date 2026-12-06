@@ -655,7 +655,7 @@ func _run() -> void:
 	var o_history: UndoRedo = manager.get_history_undo_redo(manager.get_object_history_id(old_mat))
 	o_history.undo()
 	var undone_albedo := old_mat.get_shader_parameter("layer_albedo") as Texture2DArray
-	_check(was_old and undone_albedo != null and undone_albedo.get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+	_check(was_old and undone_albedo != null and undone_albedo.get_layers() == 1
 		and not (old_mat.get_meta(&"gads_layer_sources", {}) as Dictionary).is_empty()
 		and GADSMaterials.get_texture(old_mat, "height_texture") != null and GADSMaterials.get_texture(old_mat, "albedo_texture") == null,
 		"a pre-1.1 layered material is upgraded before a main-map change, so undo keeps its main maps")

@@ -577,7 +577,7 @@ func test_validator() -> void:
 	var fixed := GADSValidator.validate(legacy, true).filter(func(i: Dictionary) -> bool: return i.get("fixed", false))
 	check(report.contains("pre-1.1 layout") and still_old and fixed.size() == 1 and not GADSMaterials.needs_layer_upgrade(old_mat)
 			and GADSMaterials.get_texture(old_mat, "height_texture") == height
-			and (old_mat.get_shader_parameter("layer_height") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1,
+			and (old_mat.get_shader_parameter("layer_height") as Texture2DArray).get_layers() == 1, # no extra layer in use
 		"Validate Setup reports a pre-1.1 layered material and its fix upgrades it")
 	check(report.contains("main layer's albedo map is 4096x8") and report.count("downscaled") == 1,
 		"Validate Setup warns that a main map over 2048 px is downscaled into the layer arrays")
