@@ -45,6 +45,9 @@ enum Combine {
 ## The node the window centres on; empty = this node.
 @export var follow: NodePath
 
+## The window moves once the followed node is 1 / WINDOW_STEP of its side from where it last moved.
+const WINDOW_STEP := 32
+
 var _data := PackedFloat32Array() # per texel: depth when stamped, stamp time
 var _image: Image
 var _texture: ImageTexture
@@ -298,6 +301,12 @@ func _update_window() -> void:
 	var cell := Vector2i(floori(center.x / t) - resolution / 2, floori(center.z / t) - resolution / 2)
 	if cell == _cell:
 		return
+	# The window moves in steps of WINDOW_STEP of its side, not per texel: each move uploads the
+	# texture again (2 MB at 512^2), which per texel was nearly every frame while walking. The
+	# addressing is toroidal, so marks stay put; the followed node stays within a step of the centre.
+	var step := maxi(resolution / WINDOW_STEP, 1)
+	if _cell.x != 1 << 30 and absi(cell.x - _cell.x) < step and absi(cell.y - _cell.y) < step:
+		return
 	var old := _cell
 	_cell = cell
 	if absi(cell.x - old.x) >= resolution or absi(cell.y - old.y) >= resolution:
@@ -372,5 +381,10 @@ func _publish() -> void:
 	if not _owns_globals():
 		GADSGlobals.set_value(GADSGlobals.DEFORM, _texture)
 	var origin := get_window_rect().position
-	GADSGlobals.set_value(GADSGlobals.DEFORM_PARAMS, Vector4(origin.x, origin.y, size_m, max_depth))
-	GADSGlobals.set_value(GADSGlobals.DEFORM_TIME, Vector4(_time, recovery_rate, 0, 0))
+	# Only what changed (a global's set reaches every material using it).
+	var params := Vector4(origin.x, origin.y, size_m, max_depth)
+	if GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) != params:
+		GADSGlobals.set_value(GADSGlobals.DEFORM_PARAMS, params)
+	var time := Vector4(_time, recovery_rate, 0, 0)
+	if GADSGlobals.get_value(GADSGlobals.DEFORM_TIME) != time:
+		GADSGlobals.set_value(GADSGlobals.DEFORM_TIME, time)
