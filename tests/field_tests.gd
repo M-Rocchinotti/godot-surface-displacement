@@ -888,6 +888,11 @@ func test_pebbles() -> void:
 	print("  pebble pixels %d; pixels that changed when the camera moved 1.24 m: %d" % [pebble_px, changed])
 	check(pebble_px > 500, "pebbles are drawn around the camera")
 	check(changed == 0, "they stay exactly where they are when the camera (and the cell window) moves")
+	# Audit #18: a field without ground (what a failed runtime bake leaves) draws no pebbles either.
+	check(pebbles.get_particles().visible, "pebbles show while the field has ground")
+	f._finish_bake(null)
+	await h.frames(2)
+	check(not f.has_ground() and not pebbles.get_particles().visible, "no pebbles while the field has no ground")
 
 
 # --- Split screen ------------------------------------------------------------------------------

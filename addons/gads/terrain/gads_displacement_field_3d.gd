@@ -214,6 +214,12 @@ func is_baking() -> bool:
 	return _baking
 
 
+## Whether the field has ground to draw on: false while a runtime bake runs and after one failed
+## (no ground meshes could be captured, the Compatibility renderer), when the field stays off.
+func has_ground() -> bool:
+	return not _baking and not _no_ground
+
+
 ## Copies the layer materials' textures and parameters into the field (automatic when [member
 ## layers] is assigned; call it after changing a layer material's parameters).
 func sync_layers() -> void:

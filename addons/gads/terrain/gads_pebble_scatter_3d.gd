@@ -117,6 +117,11 @@ func _process(_delta: float) -> void:
 	var field := get_parent() as GADSDisplacementField3D
 	if field == null or _particles == null:
 		return
+	# The pebbles lie on the field's ground: none while the field has none (a runtime bake running,
+	# or a failed one), where they would sit on a flat sheet at the node's height.
+	var shown := field.has_ground()
+	if _particles.visible != shown:
+		_particles.visible = shown
 	var cam := field._find_camera()
 	if cam == null:
 		return
@@ -137,7 +142,8 @@ func _process(_delta: float) -> void:
 			_process_material.set_shader_parameter(param, source.get_shader_parameter(param))
 		for param: String in COPIED_TO_PEBBLES:
 			_pebble_material.set_shader_parameter(param, source.get_shader_parameter(param))
-	_place(_particles, _process_material, cam.global_position)
+	if shown:
+		_place(_particles, _process_material, cam.global_position)
 	# Nothing to do with one camera (the field has no views).
 	if not _views.is_empty() or field.get_main_layer() != 0 or _particles.layers != 1:
 		_update_views(field)
