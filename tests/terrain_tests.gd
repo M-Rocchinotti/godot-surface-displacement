@@ -29,6 +29,7 @@ func _run() -> void:
 	await _test("region_data_streams_by_distance", test_region_residency)
 	await _test("collision_streams_by_distance", test_collision_streaming)
 	await _test("sparse_terrain_refuses_edits", test_sparse_edit_refused)
+	await _test("validates_chunk_quads_and_region_headers", test_grid_validation)
 	await _test("streams_around_every_camera", test_streaming_cameras)
 	await _test("imports_heightmaps_as_regions", test_import_regions)
 	await _test("chunk_lods_and_skirts", test_lods)
@@ -718,6 +719,42 @@ func test_collision_streaming() -> void:
 		"collision followed the camera (built far, freed near)")
 	holder.queue_free()
 	src.queue_free()
+	await process_frame
+	_clear_dir(dir)
+
+
+## Audit I10: chunk_quads must be a power of two (the chunk builders' LOD index math): a script value
+## is snapped (with a warning, expected) and the chunks build at every LOD; a region file whose header
+## carries an invalid chunk_quads or size is refused by load_regions (an error, expected).
+func test_grid_validation() -> void:
+	check(GADSTerrain3D._snap_chunk_quads(48) == 32 and GADSTerrain3D._snap_chunk_quads(100) == 128
+			and GADSTerrain3D._snap_chunk_quads(64) == 64 and GADSTerrain3D._snap_chunk_quads(1) == 8
+			and GADSTerrain3D._snap_chunk_quads(100000) == 256, "chunk_quads snaps to the nearest power of two in 8..256")
+	var t := make_terrain({"lod_levels": 8})
+	t.chunk_quads = 48
+	root.add_child(t)
+	check(t.chunk_quads == 32 and t.get_chunks().size() == 16, "chunk_quads 48 became 32, and the chunks built (%d)" % t.get_chunks().size())
+	var lods_ok := true
+	for c in t.get_chunks():
+		var mesh := c.mesh as ArrayMesh
+		var count := (mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+		for idx in (mesh.surface_get_arrays(0)[Mesh.ARRAY_INDEX] as PackedInt32Array):
+			lods_ok = lods_ok and idx >= 0 and idx < count
+	check(lods_ok, "every chunk index is a valid vertex")
+	var dir := "user://gads_bad_header"
+	_clear_dir(dir)
+	t.region_size = 16.0
+	await process_frame
+	check(t.save_regions(dir) == OK, "the terrain saved its regions")
+	t.queue_free()
+	var path := dir.path_join(_dir_files(dir, "region_", "res")[0])
+	var region := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as GADSTerrainRegion
+	region.chunk_quads = 48
+	ResourceSaver.save(region, path)
+	var l := make_terrain()
+	root.add_child(l)
+	check(not l.load_regions(dir) and l.chunk_quads == 32 and l.get_chunks().size() > 0, "a region file with chunk_quads 48 in its header is refused, the terrain unchanged")
+	l.queue_free()
 	await process_frame
 	_clear_dir(dir)
 

@@ -48,6 +48,9 @@ const MAX_LAYERS := 4
 const MESHER := &"GADSTerrainMesher"
 ## Streamed chunks built on worker threads at once.
 const MAX_STREAM_TASKS := 4
+## The range of [member chunk_quads] (powers of two).
+const MIN_CHUNK_QUADS := 8
+const MAX_CHUNK_QUADS := 256
 
 ## Heights in the red channel, 0..1 over [member height_scale] (a 16-bit PNG or an EXR keeps them
 ## smooth). Empty: a flat terrain.
@@ -145,10 +148,15 @@ const MAX_STREAM_TASKS := 4
 	set(value):
 		vertex_spacing = maxf(value, 0.01)
 		_queue_rebuild()
-## Quads per chunk side (a power of two: its LODs halve it).
+## Quads per chunk side (a power of two: its LODs halve it). A script value that is not a power of
+## two from [constant MIN_CHUNK_QUADS] to [constant MAX_CHUNK_QUADS] is snapped to the nearest one
+## (with a warning): the chunk builders' LOD index math needs it.
 @export_enum("16:16", "32:32", "64:64", "128:128") var chunk_quads := 64:
 	set(value):
-		chunk_quads = value
+		var snapped := _snap_chunk_quads(value)
+		if snapped != value:
+			push_warning("GADS: %s: chunk_quads %d is not a power of two from %d to %d; using %d." % [name, value, MIN_CHUNK_QUADS, MAX_CHUNK_QUADS, snapped])
+		chunk_quads = snapped
 		_queue_rebuild()
 ## The number of LODs per chunk (each halves the quads); at most log2(chunk_quads) + 1.
 @export_range(1, 8) var lod_levels := 5:
@@ -1542,6 +1550,10 @@ func load_regions(dir := data_directory) -> bool:
 	var header := ResourceLoader.load(dir.path_join(files[0]), "", ResourceLoader.CACHE_MODE_IGNORE) as GADSTerrainRegion
 	if header == null:
 		return false
+	if not _valid_header(header):
+		push_error("GADS: %s: the region files in %s have an invalid header (chunk_quads %d, terrain size %s, vertex spacing %s, region size %s); nothing loaded." %
+			[name, dir, header.chunk_quads, header.terrain_size, header.vertex_spacing, header.region_size])
+		return false
 	# Restore the grid from the header (any file carries it; they all agree), so _setup_grid()
 	# reproduces _nx/_nz/_spacing/_origin and the region split, then the tiles land where they came
 	# from. The setters queue a deferred rebuild, which our explicit rebuild() below makes a no-op.
@@ -1657,6 +1669,15 @@ func _load_regions_sparse(header: GADSTerrainRegion, files: PackedStringArray, d
 	_region_loads.clear()
 	rebuild()
 	return true
+
+
+## Whether a region file's header describes a grid this terrain can build (a corrupt or foreign file
+## must not reach the chunk builders): chunk_quads a valid power of two, finite positive sizes.
+static func _valid_header(header: GADSTerrainRegion) -> bool:
+	var finite := func(v: float) -> bool: return not is_nan(v) and not is_inf(v) and v > 0.0
+	return header.chunk_quads == _snap_chunk_quads(header.chunk_quads) \
+		and finite.call(header.terrain_size.x) and finite.call(header.terrain_size.y) \
+		and finite.call(header.vertex_spacing) and finite.call(header.region_size)
 
 
 ## Leaves sparse residency (a whole heightmap / splat was assigned, overriding the region files).
@@ -1967,6 +1988,17 @@ func _setup_grid() -> void:
 	_region_quads = region_chunks * cq
 	_region_cols = maxi(1, ceili(float(qx) / _region_quads))
 	_region_rows = maxi(1, ceili(float(qz) / _region_quads))
+
+
+## [param value] as a valid [member chunk_quads]: the nearest power of two (the lower on a tie)
+## within [constant MIN_CHUNK_QUADS]..[constant MAX_CHUNK_QUADS].
+static func _snap_chunk_quads(value: int) -> int:
+	var v := clampi(value, MIN_CHUNK_QUADS, MAX_CHUNK_QUADS)
+	var lo := MIN_CHUNK_QUADS
+	while lo * 2 <= v:
+		lo *= 2
+	var hi := mini(lo * 2, MAX_CHUNK_QUADS)
+	return hi if v - lo > hi - v else lo
 
 
 func _levels() -> int:
