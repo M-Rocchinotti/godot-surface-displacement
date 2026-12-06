@@ -83,6 +83,17 @@ func update(camera: Camera3D) -> void:
 		if mi == null or not mi.is_inside_tree():
 			_candidates.erase(id)
 			continue
+		# Its mesh changed since: a proxy tessellating the old one goes, and a node that is no longer
+		# a candidate (no mesh, no relief) is dropped.
+		var proxy: GADSMeshInstance3D = (_active[id] as Dictionary)["proxy"] if _active.has(id) else null
+		if proxy != null and is_instance_valid(proxy) and proxy.source_mesh != mi.mesh:
+			_release(id)
+			if not is_candidate(mi):
+				_candidates.erase(id)
+				continue
+		if mi.mesh == null:
+			_candidates.erase(id)
+			continue
 		if not mi.is_visible_in_tree():
 			continue
 		var aabb := mi.global_transform * mi.mesh.get_aabb()

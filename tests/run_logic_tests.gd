@@ -345,6 +345,14 @@ func test_prop_geometry_registration() -> void:
 	check(gads._props._candidates.size() == 2 and gads._props._candidates.has(late.get_instance_id()),
 		"and the relief props added while it is on")
 	gads.prop_geometry = false
+	# Audit #19: a candidate whose mesh is cleared later is dropped, not read every update.
+	var props := GADSPropGeometry.new()
+	props.consider(late)
+	var cam := Camera3D.new()
+	scene.add_child(cam)
+	late.mesh = null
+	props.update(cam)
+	check(not props._candidates.has(late.get_instance_id()), "a prop whose mesh was cleared is dropped (no error)")
 	scene.queue_free()
 	await process_frame
 
