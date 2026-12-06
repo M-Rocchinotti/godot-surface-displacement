@@ -43,6 +43,7 @@ func _run() -> void:
 	test_silhouette_variants()
 	await test_scatter_parameter_sync()
 	await test_stream_cameras_per_manager()
+	await test_relief_collider_search()
 	print("\nlogic tests: %d passed, %d failed" % [_passed, _failed])
 	quit(1 if _failed > 0 else 0)
 
@@ -1650,3 +1651,29 @@ func test_stream_cameras_per_manager() -> void:
 	holder.queue_free()
 	await process_frame
 	check(GADSManager.get_stream_cameras().is_empty(), "with the managers gone there are none")
+
+
+## Audit #21: a GADSReliefCollider3D without a source searches the scene at most every
+## SEARCH_INTERVAL, not every physics tick, and finds a source added later.
+func test_relief_collider_search() -> void:
+	print("
+== relief collider source search")
+	var scene := Node3D.new()
+	root.add_child(scene)
+	var target := Node3D.new()
+	scene.add_child(target)
+	var collider := GADSReliefCollider3D.new()
+	scene.add_child(collider)
+	collider.target = collider.get_path_to(target)
+	await physics_frame
+	await physics_frame
+	check(collider._source_node == null and collider._search_wait > 0.0, "with no source it waits before searching the scene again")
+	var field := GADSDisplacementField3D.new()
+	field.bake_on_ready = false
+	scene.add_child(field)
+	var start := Time.get_ticks_msec()
+	while collider._source_node == null and Time.get_ticks_msec() - start < 3000:
+		await physics_frame
+	check(collider._source_node == field, "a source added later is found on a later search")
+	scene.queue_free()
+	await process_frame
