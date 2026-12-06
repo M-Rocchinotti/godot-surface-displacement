@@ -409,6 +409,20 @@ func _run() -> void:
 	_sd_plugin.sculpt_at(terrain, aim + Vector3(0, 20, 0), Vector3.DOWN)
 	_sd_plugin.end_sculpt_stroke()
 	_check(not terrain.is_hole(aim), "Fill Holes closes it (the brush finds the surface across the hole)")
+	# Audit #12: a stroke whose release happened outside the viewport ends at the next mouse event
+	# that shows the button up, as its own undo step.
+	GADSSculpt.tool_paint = -1
+	var before_stray := terrain.get_height(aim)
+	_sd_plugin.sculpt_at(terrain, aim + Vector3(0, 20, 0), Vector3.DOWN)
+	var up := InputEventMouseMotion.new()
+	up.button_mask = 0
+	_sd_plugin._end_released_stroke(up)
+	var ended: bool = _sd_plugin._stroke_node == null
+	ur.undo()
+	await _frames_wait(2)
+	_check(ended and absf(terrain.get_height(aim) - before_stray) < 1e-4, "a stroke released outside the viewport ends at the next event and undoes on its own")
+	ur.redo()
+	await _frames_wait(2)
 	GADSSculpt.terrain_radius = 2.0
 	GADSSculpt.tool_active = false
 	GADSSculpt.tool_node = null

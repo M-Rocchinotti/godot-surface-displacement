@@ -879,12 +879,15 @@ func _forward_3d_gui_input(camera: Camera3D, event: InputEvent) -> int:
 			_brush = {}
 			update_overlays()
 		return EditorPlugin.AFTER_GUI_INPUT_PASS
+	_end_released_stroke(event)
 	var mouse := event as InputEventMouse
 	if mouse != null:
 		_update_brush(node, camera, mouse.position)
 	var button := event as InputEventMouseButton
 	if button != null and button.button_index == MOUSE_BUTTON_LEFT:
 		if button.pressed:
+			if _stroke_node != null:
+				end_sculpt_stroke() # its release was missed: a new press starts a new stroke
 			if sculpt_at(node, camera.project_ray_origin(button.position), camera.project_ray_normal(button.position)):
 				return EditorPlugin.AFTER_GUI_INPUT_STOP
 			return EditorPlugin.AFTER_GUI_INPUT_PASS
@@ -896,6 +899,19 @@ func _forward_3d_gui_input(camera: Camera3D, event: InputEvent) -> int:
 		sculpt_at(node, camera.project_ray_origin(motion.position), camera.project_ray_normal(motion.position))
 		return EditorPlugin.AFTER_GUI_INPUT_STOP
 	return EditorPlugin.AFTER_GUI_INPUT_PASS
+
+
+## Ends a stroke whose left-button release happened outside the 3D viewport (it never reached
+## [method _forward_3d_gui_input]): the next mouse event there shows the button up. Without this the
+## next press continued the old stroke, merging two strokes into one undo step.
+func _end_released_stroke(event: InputEvent) -> void:
+	var mouse := event as InputEventMouse
+	if _stroke_node == null or mouse == null or (mouse.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+		return
+	var button := event as InputEventMouseButton
+	if button != null and button.button_index == MOUSE_BUTTON_LEFT and not button.pressed:
+		return # the release itself: handled where it arrives
+	end_sculpt_stroke()
 
 
 ## The brush outline under the mouse while the Sculpt tool is on.
