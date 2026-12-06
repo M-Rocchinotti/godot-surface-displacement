@@ -39,6 +39,7 @@ func _run() -> void:
 	await _test("ground_bake_precision", test_ground_bake)
 	await _test("pebbles_stay_put", test_pebbles)
 	await _test("split_screen_cameras", test_split_screen)
+	await _test("shadows_follow_the_camera_cull_mask", test_shadows_follow_cull_mask)
 	await _test("lifetime_resize_viewports", test_lifetime)
 	await _test("demo_scenes_render", test_demo_scenes)
 	await _test("demo_camera_flies", test_demo_camera)
@@ -978,6 +979,13 @@ func test_split_screen() -> void:
 	var share_b := ring0_share(img_b, 20)
 	print("  innermost ring under the cameras: main %.2f, extra %.2f" % [share_a, share_b])
 	check(share_a > 0.9 and share_b > 0.9, "each viewport shows the field's innermost ring under its own camera")
+	# The manager owns only the camera_layers bits of a mask: a layer the game toggles at runtime stays.
+	const GAME_LAYER := 1 << 3
+	cam_a.cull_mask &= ~GAME_LAYER
+	cam_b.cull_mask &= ~GAME_LAYER
+	await h.frames(3)
+	check(not (cam_a.cull_mask & GAME_LAYER) and not (cam_b.cull_mask & GAME_LAYER) and cam_a.cull_mask & main_layer and cam_b.cull_mask & view_layer,
+		"a non-GADS layer turned off on registered cameras at runtime stays off")
 	# Presets reach the views: Off hides them, a preset change rebuilds them with fewer rings.
 	gads.preset = GADSSettings.Preset.OFF
 	await h.frames(4)
@@ -993,10 +1001,121 @@ func test_split_screen() -> void:
 	gads.remove_camera(cam_b)
 	await h.frames(4)
 	check(f.get_child_count(true) == 2 and pebbles.get_child_count(true) == 1 and f.get_mesh_instance().layers == 1
-			and pebbles.get_particles().layers == 1 and cam_a.cull_mask == mask_a and cam_b.cull_mask == mask_b,
-		"removing the camera frees the copies and restores the layers and masks")
+			and pebbles.get_particles().layers == 1 and cam_a.cull_mask == mask_a & ~GAME_LAYER and cam_b.cull_mask == mask_b & ~GAME_LAYER,
+		"removing the camera frees the copies and restores only the camera_layers bits of the masks")
+	cam_a.cull_mask = mask_a
+	cam_b.cull_mask = mask_b
+	# More extra cameras than camera_layers leave room for: the one left over is parallax only.
+	var cam_c := Camera3D.new()
+	h.scene.add_child(cam_c)
+	cam_c.global_position = Vector3(-30, 20, 0)
+	var mask_c := cam_c.cull_mask
+	gads._layer_warned[cam_c.get_instance_id()] = true # its warning is expected (not a log problem)
+	gads.camera_layers = 0x30000 # the main layer and one extra
+	gads.extra_cameras = [cam_b, cam_c] as Array[Camera3D]
+	await h.frames(4)
+	check(f.get_view_cameras() == ([cam_b] as Array[Camera3D]) and not (cam_c.cull_mask & gads.camera_layers) and (cam_c.cull_mask & 1)
+			and cam_b.cull_mask & f.get_view_mesh_instance(cam_b).layers,
+		"an extra camera beyond camera_layers gets no view and sees none of the grids (parallax only)")
+	gads.extra_cameras = [] as Array[Camera3D]
+	gads.camera_layers = 0xF0000
+	await h.frames(2)
+	check(cam_a.cull_mask == mask_a and cam_b.cull_mask == mask_b and cam_c.cull_mask == mask_c, "and the masks come back")
+	# The manager leaving the tree takes its views back; re-entering gives them again.
+	gads.add_camera(cam_b)
+	await h.frames(4)
+	h.scene.remove_child(gads)
+	await h.frames(3)
+	var out_ok := f.get_view_cameras().is_empty() and cam_b.cull_mask == mask_b and not GADSManager.get_stream_cameras().has(cam_b)
+	h.scene.add_child(gads)
+	await h.frames(4)
+	var back_mesh := f.get_view_mesh_instance(cam_b)
+	check(out_ok and f.get_view_cameras() == ([cam_b] as Array[Camera3D]) and back_mesh != null and cam_b.cull_mask & back_mesh.layers
+			and GADSManager.get_stream_cameras().has(cam_b), "a manager leaving the tree drops its views and masks; back in the tree it restores them")
+	# A registered camera freed without remove_camera(): its copies go, nothing touches it.
+	gads.add_camera(cam_c)
+	await h.frames(4)
+	var had_view := f.get_view_mesh_instance(cam_c) != null and pebbles.get_view_particles(cam_c) != null
+	cam_c.free()
+	await h.frames(4)
+	check(had_view and f.get_view_cameras() == ([cam_b] as Array[Camera3D]) and f.get_child_count(true) == 3 and pebbles.get_child_count(true) == 2
+			and gads.extra_cameras == ([cam_b] as Array[Camera3D]), "a freed extra camera's view and pebbles are removed (no errors)")
+	gads.remove_camera(cam_b)
+	await h.frames(4)
+	check(f.get_child_count(true) == 2 and pebbles.get_child_count(true) == 1 and cam_a.cull_mask == mask_a and cam_b.cull_mask == mask_b,
+		"and with the last one removed everything is as with one camera")
 	second.queue_free()
 	await h.frames(2)
+
+
+## Godot culls shadow casters by the rendering camera's cull mask (directional, omni and spot
+## lights): an object on a layer the camera does not see casts no shadow into its image. So the
+## extra cameras' copies of the field (on their own layers) shadow only their own camera's view.
+func test_shadows_follow_cull_mask() -> void:
+	h.clear_scene()
+	var vp := SubViewport.new()
+	vp.size = Vector2i(256, 256)
+	vp.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	vp.own_world_3d = true
+	root.add_child(vp)
+	var ground := MeshInstance3D.new()
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(20, 20)
+	ground.mesh = plane
+	vp.add_child(ground)
+	var box := MeshInstance3D.new()
+	var box_mesh := BoxMesh.new()
+	box_mesh.size = Vector3(2, 0.2, 2)
+	box.mesh = box_mesh
+	box.position = Vector3(0, 2, 0)
+	vp.add_child(box)
+	var cam := Camera3D.new()
+	cam.projection = Camera3D.PROJECTION_ORTHOGONAL
+	cam.size = 16.0
+	vp.add_child(cam)
+	cam.global_transform = Transform3D(Basis(Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)), Vector3(0, 10, 0))
+	cam.current = true
+	cam.cull_mask = 0xFFFFF & ~(1 << 16)
+	var sun := DirectionalLight3D.new()
+	sun.shadow_enabled = true
+	vp.add_child(sun)
+	sun.global_transform = Transform3D(Basis.looking_at(Vector3(-1, -1, 0).normalized(), Vector3.FORWARD), Vector3(0, 5, 0))
+	var omni := OmniLight3D.new()
+	omni.shadow_enabled = true
+	omni.omni_range = 30.0
+	omni.light_energy = 3.0
+	omni.position = Vector3(2, 4, 0)
+	vp.add_child(omni)
+	var spot := SpotLight3D.new()
+	spot.shadow_enabled = true
+	spot.spot_range = 30.0
+	spot.spot_angle = 70.0
+	spot.light_energy = 3.0
+	vp.add_child(spot)
+	spot.global_transform = Transform3D(Basis.looking_at(Vector3(-1, -1, 0).normalized(), Vector3.FORWARD), Vector3(2, 4, 0))
+	# Every light throws the box's shadow onto world x ~ -2 (pixel 96 of 256 at 16 px/m).
+	for light: Light3D in [sun, omni, spot]:
+		for other: Light3D in [sun, omni, spot]:
+			other.visible = other == light
+		var lum := []
+		for layer in [1, 1 << 16]:
+			box.layers = layer
+			for i in 8:
+				await process_frame
+			await RenderingServer.frame_post_draw
+			lum.append(vp.get_texture().get_image().get_pixel(96, 128).get_luminance())
+		print("  %s: under the box %.3f when the camera sees it, %.3f when its layer is culled" % [light.get_class(), lum[0], lum[1]])
+		check(lum[0] < 0.7 * lum[1], "%s: the box on a seen layer casts its shadow" % light.get_class())
+		box.layers = 1 << 16
+		box.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		for i in 8:
+			await process_frame
+		await RenderingServer.frame_post_draw
+		var off := vp.get_texture().get_image().get_pixel(96, 128).get_luminance()
+		box.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		check(absf(lum[1] - off) < 0.01, "%s: on a layer the camera culls it casts none (%.3f, as with shadows off %.3f)" % [light.get_class(), lum[1], off])
+	vp.queue_free()
+	await process_frame
 
 
 # --- 7. Lifetime --------------------------------------------------------------------------------

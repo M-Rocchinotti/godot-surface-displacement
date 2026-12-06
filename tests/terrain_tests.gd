@@ -768,6 +768,22 @@ func test_streaming_cameras() -> void:
 	check(not one_camera.has(Vector2i(3, 3)) and t.get_detail_field().get_view_cameras().is_empty(),
 		"with one camera the far corner is not resident and the field has no extra views")
 	gads.add_camera(other)
+	# Until its own ground window is bound the view stays hidden (its material starts with the main
+	# camera's window, which does not reach this corner).
+	var field := t.get_detail_field()
+	var hidden_until_ground := true
+	var seen_view := false
+	for i in 600:
+		await process_frame
+		var vmi := field.get_view_mesh_instance(other)
+		if vmi == null:
+			continue
+		seen_view = true
+		if field.get_view_ground(other) == null:
+			hidden_until_ground = hidden_until_ground and not vmi.visible
+		else:
+			break
+	check(seen_view and hidden_until_ground, "the extra camera's view is hidden until its own ground window is bound")
 	await _settle_slow(t)
 	var resident: Array = t.get_resident_regions()
 	print("  resident with a camera at each corner: %s" % [resident])
@@ -780,7 +796,6 @@ func test_streaming_cameras() -> void:
 	expected.sort()
 	check(built == expected, "exactly the chunks within the radius of either camera are built (%d)" % built.size())
 	check(t._shapes.has(Vector2i(0, 0)) and t._shapes.has(Vector2i(7, 7)), "with collision near both cameras")
-	var field := t.get_detail_field()
 	var main_bake := field.ground_bake
 	var view_bake := field.get_view_ground(other)
 	check(field.get_view_cameras() == ([other] as Array[Camera3D]), "the detail field has a view for the extra camera")
@@ -788,6 +803,7 @@ func test_streaming_cameras() -> void:
 		"the field's own ground window stays around the main camera")
 	check(view_bake != null and view_bake.get_rect().has_point(Vector2(56, 56)), "the extra camera's view has its own ground window around it (%s)"
 		% (view_bake.get_rect() if view_bake != null else "none"))
+	check(field.get_view_mesh_instance(other) != null and field.get_view_mesh_instance(other).visible, "and then shows")
 	if view_bake != null:
 		var hv: float = view_bake.sample(Vector2(56.25, 55.75))["height"]
 		var ht := t.get_height(Vector3(56.25, 0, 55.75))
@@ -805,6 +821,19 @@ func test_streaming_cameras() -> void:
 	var after: Array = t.get_resident_regions()
 	check(not after.has(Vector2i(3, 3)) and not _chunk_keys(t).has(Vector2i(7, 7)) and field.get_view_cameras().is_empty(),
 		"removing the camera lets its corner go and removes its view (%s)" % [after])
+	# A registered camera freed without remove_camera() (the terrain processes before the field
+	# drops its view): no errors, its view and ground window go.
+	var gone := Camera3D.new()
+	holder.add_child(gone)
+	gone.position = Vector3(56, 20, 56)
+	gads.add_camera(gone)
+	await _settle_slow(t)
+	var had := field.get_view_cameras().size() == 1 and t._view_windows.size() == 1
+	gone.free()
+	for i in 4:
+		await process_frame
+	check(had and field.get_view_cameras().is_empty() and t._view_windows.is_empty() and gads.extra_cameras.is_empty()
+			and GADSManager.get_stream_cameras().is_empty(), "a freed extra camera's view and ground window are removed")
 	holder.queue_free()
 	src.queue_free()
 	await process_frame
