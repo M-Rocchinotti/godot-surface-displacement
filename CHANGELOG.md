@@ -12,15 +12,24 @@ All notable changes to this project are documented here. The format follows
   `add_camera(camera)` / `remove_camera(camera)`) gives each extra camera its own copy of every
   near-camera field (at most `extra_camera_levels` rings, default 2) and its own pebble window,
   seen only by that camera: the copies sit on the render layers in `camera_layers` (17-20 by
-  default) and the manager sets the cameras' cull masks, restoring them when the cameras go.
-  `parallax_only_cameras` (`add_camera(camera, false)`) see the world with parallax only, without
-  any field. Streaming terrains keep the regions, chunks and collision near every registered
+  default) and the manager owns those bits of the cameras' cull masks (other bits stay as the game
+  sets them at runtime), restoring only them when the cameras go. `parallax_only_cameras`
+  (`add_camera(camera, false)`) see the world with parallax only, without any field; so does an
+  extra camera beyond the available `camera_layers` bits (with a warning). A registered camera
+  freed without `remove_camera()` is dropped with its copies; managers keep their cameras apart
+  (one leaving the tree no longer clears another's) and a manager re-entering the tree applies its
+  cameras again. Under a streaming terrain a copy stays hidden until its own ground window is
+  bound. Copies may cast shadows: Godot 4.7.2 culls shadow casters by the rendering camera's cull
+  mask for directional, omni and spot lights (measured in the field tests), so they shadow only
+  their own camera's view. Streaming terrains keep the regions, chunks and collision near every registered
   camera and build a detail-field ground window around each extra one; streamed bakes stay loaded
   near any of them. With one camera nothing changes (no copies, no layer or mask changes).
   Measured in the new `demo/split_screen.tscn` (GTX 1080, Ultra, 960 x 540 halves): the second
   half costs 2.05-2.12 ms GPU with its own field against 1.22-1.36 ms parallax only. New field
   API: `get_camera()`, `set_views()`, `get_view_cameras()`, `get_view_mesh_instance()`,
-  `get_view_material()`, `get_view_levels()`, `get_main_layer()`, `set_view_ground()`, and an
+  `get_view_material()`, `get_view_levels()`, `get_main_layer()`, `set_view_ground()`,
+  `view_ground_streamed`, `set_material_parameter()` (a parameter set directly on
+  `get_material()` reaches the main grid only, not the copies or pebbles), and an
   optional ring count on `get_reach()`, `get_snap()`, `get_fade_range()`, `get_morph_range()`,
   `snapped_origin()`; scatter: `get_window_cell(camera)`, `get_view_particles(camera)`. Field and
   terrain tests cover it (split screen with cameras 30 m apart; streaming around two corners).
@@ -32,12 +41,28 @@ All notable changes to this project are documented here. The format follows
   slices 1-3, and the layered variants no longer declare `albedo_texture` / `normal_texture` /
   `orm_texture` / `height_texture`: a layered fragment shader declares 8 samplers of its own
   instead of 12 (measured from the variants' uniform lists; single-layer variants unchanged at 6).
-  Each slice keeps its texture's imported mips and colour space as before. The main maps' source
+  Each slice keeps its texture's colour space, and its imported mips when its map already has the
+  arrays' shared resolution and is square; a map that is resized into the array (another size, or
+  over 2048 px, which Validate Setup now warns about) gets freshly generated mips. The main maps' source
   textures are kept as `gads_layer_sources` metadata (an undeclared shader parameter is not saved)
   and read through the new `GADSMaterials.get_texture()`; `GADSMaterials.set_texture()` rebuilds
   a channel's array, and `GADSMaterials.upgrade_layered()` converts a layered material saved with
-  the old three-slice arrays (run by `GADSManager` and `GADSTerrain3D`). The bake, the exporter,
-  GI proxies, the profiler and Validate Setup read the main maps through `get_texture()`.
+  the old three-slice arrays. The bake, the exporter, GI proxies, the profiler, Validate Setup,
+  the near-camera field and `combine_layers()` read the main maps through `get_texture()`. Since
+  Godot's inspector has no slots for undeclared parameters, the GADS material inspector shows the
+  four main maps of a layered material (undoable, through `set_texture()`). The arrays are
+  uncompressed: about 5.33 MiB per 1024 x 1024 slice with mips, 21 MiB per layer's four maps and
+  85 MiB per layered material at 1024 (all 4 slices are allocated); compression is left to a
+  later performance pass.
+
+  **Migration from 1.0:** layered materials saved by 1.0 are upgraded in memory wherever GADS meets
+  them (`GADSManager`, `GADSTerrain3D`, `GADSMeshInstance3D`, `GADS.surface()`, the material
+  inspector, `set_texture()`, Validate Setup), so they draw correctly without changes. To store
+  the new layout, run **GADS: Validate Setup** in the editor once per scene: it reports each old
+  material, upgrades it, saves it if it is a file of its own and marks the scene unsaved for a
+  built-in one. Scripts that read or wrote `albedo_texture` / `normal_texture` / `orm_texture` /
+  `height_texture` on a layered material with `get_shader_parameter()` /
+  `set_shader_parameter()` must use `GADSMaterials.get_texture()` / `set_texture()`.
   Whether the layered terrain now links in a browser is not verified yet: the demo keeps its
   single-material web fallback behind `WEB_LAYERED_TERRAIN`.
 

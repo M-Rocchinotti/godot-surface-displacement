@@ -316,6 +316,11 @@ fade of its ring count, and, under a streamed terrain, its own ground window. Wi
 field and scatter check one empty dictionary per frame and change no layer; the manager does not
 process at all for cameras. Streaming takes the union of the cameras: a chunk or region is wanted
 within the radius of any camera and dropped only beyond the drop distance of all of them.
+The manager owns only the `camera_layers` bits of a cull mask (recomputed from the camera's current
+mask, so the game's own runtime changes stick). Every camera list skips freed cameras, so a camera
+freed without `remove_camera()` costs no error; its copies go on the field's next frame. Shadows
+need no handling: Godot culls shadow casters by the rendering camera's cull mask (directional and
+positional lights, measured on 4.7.2), so a copy's shadows fall only in its own camera's view.
 
 ## 7. Resource lifetime
 

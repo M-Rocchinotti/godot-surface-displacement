@@ -118,8 +118,10 @@ Not code: **maturity** — shipped projects, community, longevity.
     `GADSMaterials.get_texture()` reads a main map from either place (bake, exporter, GI proxy,
     profiler, Validate Setup use it), `set_texture()` rebuilds that channel's array
     (`GADSSurface.set_height_texture()`), and `upgrade_layered()` turns a material saved with the
-    1b three-slice arrays into the new layout (called by `GADSManager` registration and by
-    `GADSTerrain3D`). Mips and colour space are as in 1a: each slice keeps its imported mip chain,
+    1b three-slice arrays into the new layout (called wherever GADS meets a material: manager
+    registration, `GADSTerrain3D`, `GADSMeshInstance3D`, `GADS.surface()`, the material inspector,
+    `set_texture()`, Validate Setup). Mips and colour space are as in 1a: a slice keeps its imported
+    mip chain unless it is resized into the array (then its mips are generated),
     albedo is `source_color` (sRGB), normal/ORM/height linear. The cost: the main layer's maps are
     now uncompressed RGBA8/RF slices like the extra layers', and maps of different sizes are
     resized to the largest (the demo's are all 1024).

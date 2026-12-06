@@ -369,16 +369,33 @@ layer_slope[].x` (`(0.6, 0.85)`: tops only, for moss or snow). Within the mask t
 wins (height-aware blending: sand fills the gaps between stones before it covers them), with a
 transition `layer_blend_width[]` high. All four layers share one texture array per channel
 (`layer_albedo`, `layer_normal`, `layer_orm`, `layer_height` as `sampler2DArray`): slice 0 is the
-main layer, slices 1-3 the extra layers, each keeping its texture's imported mips (sRGB albedo,
-linear normal, ORM and height). A layered variant therefore declares no `albedo_texture` /
-`normal_texture` / `orm_texture` / `height_texture` of its own and binds 8 texture units of its
-own instead of 12. The slices share a resolution (the largest map's, at most 2048), so maps of
-different sizes are resized to it. `GADSMaterials` keeps every slice's source texture as the
-material's `gads_layer_sources` metadata (an undeclared parameter is not saved with the material):
-read a main map with `GADSMaterials.get_texture(material, "height_texture")` and change one with
+main layer, slices 1-3 the extra layers (sRGB albedo, linear normal, ORM and height). A layered
+variant therefore declares no `albedo_texture` / `normal_texture` / `orm_texture` /
+`height_texture` of its own and binds 8 texture units of its own instead of 12. The slices share a
+resolution (the largest map's, at most 2048, `GADSMaterials.LAYER_ARRAY_MAX_SIZE`): a slice whose
+map already has that size and is square keeps its imported mips; any other is resized to it and
+gets freshly generated mips (Validate Setup warns when a map over 2048 px is downscaled).
+`GADSMaterials` keeps every slice's source texture as the material's `gads_layer_sources`
+metadata (an undeclared parameter is not saved with the material): read a main map with
+`GADSMaterials.get_texture(material, "height_texture")` and change one with
 `GADSMaterials.set_texture()`, which rebuilds that array (`GADSSurface.set_height_texture()` does).
-A layered material saved before this layout (three-slice arrays) is upgraded when a `GADSManager`
-registers it or a `GADSTerrain3D` uses it (`GADSMaterials.upgrade_layered()`). The march, the
+In the editor, the GADS row at the top of a layered material's inspector has slots for the four
+main maps (albedo, normal, ORM, height), which Godot's own inspector no longer shows; a change goes
+through `set_texture()` and is undoable.
+
+*Memory.* The arrays are uncompressed (RGBA8 for albedo, normal and ORM, 32-bit float for
+height): a 1024 x 1024 slice with mips takes about 5.33 MiB, so one layer's four maps about 21 MiB.
+Every array always has 4 slices at the shared resolution (an unused one is filled, at full size),
+so a layered material at 1024 takes about 85 MiB of VRAM and at 2048 about 341 MiB, whatever the
+source textures' import compression.
+
+*Upgrading from 1.0.* A layered material saved before this layout (three-slice arrays, main maps as
+separate parameters) is upgraded in memory (`GADSMaterials.upgrade_layered()`) wherever GADS meets
+it: a `GADSManager` registering it, a `GADSTerrain3D`, a `GADSMeshInstance3D` when ready,
+`GADS.surface()`, the material inspector, `GADSMaterials.set_texture()` and Validate Setup. To keep
+the new layout on disk, run **GADS: Validate Setup** in the editor: it reports such materials,
+upgrades them, saves a material that is a file of its own and marks the scene unsaved for a
+built-in one (save the scene). The march, the
 self-shadow and the shading follow the blended relief; GADSManager presets switch layered materials
 like any other. A baked mesh (`GADSMeshInstance3D`) bakes the blended relief of the first two extra
 layers into its geometry. **Paint Layers** (below) paints the vertex colour masks in the viewport.
@@ -539,15 +556,25 @@ gads.remove_camera(camera)
 ```
 
 With one camera nothing changes and nothing extra exists. With extra cameras, every field gets a
-copy of its grid (a second MeshInstance3D sharing the field's mesh and textures, with its own
-material) around each extra camera, of at most `extra_camera_levels` rings, and every pebble
-scatter a window of pebbles around it. Render layers keep them apart: the field's own grid moves
-to the lowest of `camera_layers`, each extra camera's to the next, and the manager sets the
-cameras' cull masks so the main camera (the viewport's, or the field's `camera`) sees only its
-own grid, each extra camera only its own and a parallax-only camera none; it restores the masks
-when the cameras are removed. Keep other objects off those layers (or choose others), and
-register every camera that renders the world: a camera the manager does not know sees all
-the grids. POM, the terrain's chunks and their LODs need nothing: the engine draws them per view.
+copy of its grid around each extra camera (a second MeshInstance3D with a grid mesh of its own,
+built for its at most `extra_camera_levels` rings, and its own material sharing the field's
+textures), and every pebble scatter a window of pebbles around it. Render layers keep them apart:
+the field's own grid moves to the lowest of `camera_layers`, each extra camera's to the next, and
+the manager sets the cameras' cull masks so the main camera (the viewport's, or the field's
+`camera`) sees only its own grid, each extra camera only its own and a parallax-only camera none.
+It owns only the `camera_layers` bits of a mask: other layers the game turns on or off at runtime
+stay as set, and removing the cameras restores just those bits. An extra camera beyond the layers
+(`camera_layers` has one bit per camera, the main one included) is treated as parallax-only, with
+a warning. Keep other objects off those layers (or choose others), and register every camera that
+renders the world: a camera the manager does not know sees all the grids. A registered camera
+that is freed without `remove_camera()` is dropped (its copies go). Under a streaming
+`GADSTerrain3D` a copy stays hidden until its own ground window around its camera has been built.
+Shadows need nothing either: Godot culls shadow casters by the rendering camera's cull mask
+(directional, omni and spot lights alike, measured on 4.7.2 in the field tests), so a copy with
+`cast_shadows` on shadows only its own camera's view. A copy takes the field's material
+parameters when the field changes them; a parameter you set yourself on `field.get_material()`
+reaches the main grid only, so set it with `field.set_material_parameter()` to reach the copies and
+pebbles too. POM, the terrain's chunks and their LODs need nothing: the engine draws them per view.
 Streaming terrains keep the regions, chunks and collision near every camera (the main one and
 all registered ones), a streamed terrain's detail field gets a ground window around each extra
 camera, and streamed bakes (`stream_bake`) stay loaded near any of them. `get_view_cameras()`
@@ -1387,7 +1414,7 @@ pass because two errors cancel.
   manager's `extra_cameras` or `parallax_only_cameras` sees every camera's field around their
   cameras (none around itself), and with extra cameras the manager owns the `camera_layers` bits
   of the cameras' cull masks. Only as many extra cameras get a field as `camera_layers` has bits
-  beyond the main one (3 by default). Each extra field costs about as much as the main one (see
+  beyond the main one (3 by default); the others are parallax-only. Each extra field costs about as much as the main one (see
   Several cameras). Per camera there is no tessellation: `GADSManager.prop_geometry` and
   view-dependent GADSMeshInstance3D nodes tessellate for the main camera, and other cameras see that
   mesh. A GADSReliefCollider3D follows its own `target`, as before.
