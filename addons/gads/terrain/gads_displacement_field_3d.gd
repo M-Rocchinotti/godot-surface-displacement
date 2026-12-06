@@ -869,6 +869,19 @@ func _apply_params() -> void:
 			Vector3(2.0 * reach, _height_range.y - _height_range.x + push + _max_amp() + 0.2, 2.0 * reach))
 
 
+## After [member ground_bake]'s data was rewritten in place (a terrain edit; same size and format):
+## uploads it into the texture the field already draws, instead of a new texture and parameters
+## (which every view and the pebbles would copy again).
+func ground_data_changed() -> void:
+	if ground_bake == null or ground_bake.data == null:
+		return
+	if _ground_texture != null and not _ground_dirty and _ground_texture.get_size() == Vector2(ground_bake.data.get_size()) \
+			and _ground_texture.get_format() == ground_bake.data.get_format():
+		_ground_texture.update(ground_bake.data)
+	else:
+		_ground_dirty = true
+
+
 func _apply_ground() -> void:
 	if ground_bake != null and ground_bake.data != null:
 		_ground_texture = ImageTexture.create_from_image(ground_bake.data)

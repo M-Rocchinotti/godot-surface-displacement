@@ -327,6 +327,7 @@ var _whole_shape: CollisionShape3D # the whole terrain's height shape (not strea
 var _edit_dirty := Rect2i() # grid vertices whose ground data and map textures wait for flush_edits()
 var _edit_maps_dirty := {}
 var _edit_queued := false
+var _collision_dirty := Rect2i() # grid vertices whose collision waits for flush_edits()
 
 
 func _ready() -> void:
@@ -389,6 +390,7 @@ func rebuild() -> void:
 	_build_holes()
 	_edit_dirty = Rect2i()
 	_edit_maps_dirty = {}
+	_collision_dirty = Rect2i()
 	_heights.clear()
 	_w1.clear()
 	_w2.clear()
@@ -766,7 +768,8 @@ func _repaint_ground(rect: Rect2) -> void:
 			if c.a > 0.5:
 				c.b = (code + 1) / 8.0
 				bake.data.set_pixel(tx, ty, c)
-	_field.ground_bake = bake # uploads it again
+	bake.data_changed()
+	_field.ground_data_changed() # into the texture the field draws (no new texture)
 
 
 ## The texel of the ground data (m): the vertex spacing divided by [member detail_subdivision],
@@ -818,8 +821,20 @@ func _ground_arrays(rect := Rect2(), store := {}, paint: Variant = null) -> Dict
 	var gp := _ground_offset_cache
 	var holed := _hole_count > 0 if store.is_empty() else _region_dims.has("holes")
 	var painted: Dictionary = _paint if paint == null else paint
-	if ClassDB.class_exists(MESHER) and painted.is_empty() and store.is_empty():
-		var part: Dictionary = ClassDB.class_call_static(MESHER, &"ground_arrays", _grid_state(1), i0, Vector2i(w, d), texel, gp.y, layers.size())
+	if ClassDB.class_exists(MESHER) and store.is_empty() and (painted.is_empty() or not _w1.is_empty()):
+		var state := _grid_state(1)
+		if not painted.is_empty():
+			# What paint_layer() painted, folded into copies of the per-vertex weights: the native pass
+			# reads them as _grid_weights() would (after a paint the GDScript path took seconds).
+			var w1 := _w1.duplicate()
+			var w2 := _w2.duplicate()
+			for k: int in painted:
+				var v: Vector2 = painted[k]
+				w1[k] = v.x
+				w2[k] = v.y
+			state["w1"] = w1
+			state["w2"] = w2
+		var part: Dictionary = ClassDB.class_call_static(MESHER, &"ground_arrays", state, i0, Vector2i(w, d), texel, gp.y, layers.size())
 		part.merge({"first": i0, "size": Vector2i(w, d), "texel": texel})
 		if holed:
 			_cut_ground_holes(part, store)
@@ -1362,6 +1377,7 @@ func _blit(dst: PackedFloat32Array, channels: int, src: PackedFloat32Array, size
 ## edited rectangle. Runs by itself once a frame after edits; call it to have them at once.
 func flush_edits() -> void:
 	_edit_queued = false
+	_flush_collision()
 	if not _edit_dirty.has_area():
 		return
 	var rect := _edit_dirty
@@ -1376,6 +1392,22 @@ func flush_edits() -> void:
 		(surfacemap as ImageTexture).update(_surface_image())
 	_edit_maps_dirty = {}
 	_update_ground_region(rect)
+
+
+## The whole terrain's height shape within the vertices sculpted since the last flush.
+func _flush_collision() -> void:
+	var rect := _collision_dirty
+	_collision_dirty = Rect2i()
+	if not rect.has_area() or _whole_shape == null or not is_instance_valid(_whole_shape) or _heights.is_empty():
+		return
+	var shape := _whole_shape.shape as HeightMapShape3D
+	var map := shape.map_data
+	if map.size() != _heights.size():
+		return
+	for z in range(rect.position.y, rect.end.y):
+		for x in range(rect.position.x, rect.end.x):
+			map[z * _nx + x] = _heights[z * _nx + x] / _spacing
+	shape.map_data = map
 
 
 ## Saves the edited heightmap and splat map into [member data_directory] (or where they were saved
@@ -1868,15 +1900,11 @@ func _heights_changed(rect: Rect2i) -> void:
 				_w1[z * _nx + x] = w.x
 				_w2[z * _nx + x] = w.y
 	_rebuild_chunks(grown)
-	if _whole_shape != null and is_instance_valid(_whole_shape) and not _heights.is_empty():
-		var shape := _whole_shape.shape as HeightMapShape3D
-		var map := shape.map_data
-		for z in range(rect.position.y, rect.end.y):
-			for x in range(rect.position.x, rect.end.x):
-				map[z * _nx + x] = _heights[z * _nx + x] / _spacing
-		shape.map_data = map
+	# The whole terrain's height shape: once a frame (flush_edits), not per dab -- each update copies
+	# the whole map and rebuilds the physics height field.
+	_collision_dirty = rect if not _collision_dirty.has_area() else _collision_dirty.merge(rect)
 	_queue_edit_flush(grown, "height")
-	_region_sync() # the edited heights (and the caches they changed) back into the store
+	_region_sync_rect(grown, ["height", "heights", "w1", "w2"]) # the edited heights (and the caches) into the store
 
 
 ## After the splat weights of grid [param rect] changed in _splat.
@@ -1890,7 +1918,7 @@ func _weights_changed(rect: Rect2i) -> void:
 	_repaint_chunks(local)
 	_update_control_map()
 	_queue_edit_flush(rect, "splat")
-	_region_sync() # the edited splat weights (and the caches) back into the store
+	_region_sync_rect(rect, ["splat", "w1", "w2"]) # the edited splat weights (and the caches) into the store
 
 
 ## After the surface-paint texels of grid [param rect] changed in [member _surface] (Stage 6): bind
@@ -1902,7 +1930,7 @@ func _surface_changed(rect: Rect2i) -> void:
 		return
 	_update_surface_paint()
 	_queue_edit_flush(rect, "surface")
-	_region_sync() # the edited surface paint back into the store
+	_region_sync_rect(rect, ["surface"]) # the edited surface paint into the store
 
 
 func _build_weights_rect(rect: Rect2i) -> void:
@@ -1980,8 +2008,8 @@ func _update_ground_region(rect: Rect2i) -> void:
 			var t := first + Vector2i(x, y)
 			if t.x < 0 or t.y < 0 or t.x >= bake_size.x or t.y >= bake_size.y:
 				continue
-			bake.data.set_pixel(t.x, t.y, bake.encode(heights[y * size.x + x], codes[y * size.x + x]))
-	_field.ground_bake = bake # uploads it again
+			bake.write(t.x, t.y, heights[y * size.x + x], codes[y * size.x + x])
+	_field.ground_data_changed() # into the texture the field draws (no new texture)
 
 
 # --- The grid -----------------------------------------------------------------------------------
@@ -2049,6 +2077,39 @@ func _region_sync() -> void:
 	if not _w1.is_empty():
 		_region_put("w1", _nx, _nz, 1, _w1)
 		_region_put("w2", _nx, _nz, 1, _w2)
+
+
+## [method _region_sync] for an edit of grid vertices [param rect] in the maps [param names] (one
+## texel per vertex): re-slices only the regions the rect touches, not every region of every map
+## (a dab on a 16-region terrain copied all of them). A single region holds the maps by reference
+## and needs nothing; a map that is not one texel per vertex (or not stored yet) is split whole.
+func _region_sync_rect(rect: Rect2i, names: Array) -> void:
+	if _sparse or (_region_cols == 1 and _region_rows == 1):
+		if not _sparse and _regions.is_empty():
+			_region_sync()
+		return
+	var flats := {"height": _src.get("data"), "splat": _splat.get("data"), "surface": _surface.get("data"), "holes": _holes,
+		"heights": _heights, "w1": _w1, "w2": _w2}
+	for name: String in names:
+		var flat: Variant = flats.get(name)
+		var dims: Dictionary = _region_dims.get(name, {})
+		if flat == null or (flat is PackedFloat32Array and (flat as PackedFloat32Array).is_empty()) \
+				or (flat is PackedByteArray and (flat as PackedByteArray).is_empty()):
+			continue
+		if dims.is_empty() or int(dims["w"]) != _nx or int(dims["h"]) != _nz:
+			_region_sync()
+			return
+		var ch: int = dims["ch"]
+		for ry in _region_rows:
+			for rx in _region_cols:
+				var coord := Vector2i(rx, ry)
+				var r := _region_vertex_rect(coord)
+				if not r.intersects(rect) or not _regions.has(coord):
+					continue
+				var tile: Variant = PackedByteArray() if name == "holes" else PackedFloat32Array()
+				for y in range(r.position.y, r.end.y):
+					tile.append_array(flat.slice((y * _nx + r.position.x) * ch, (y * _nx + r.end.x) * ch))
+				_regions[coord][name] = tile
 
 
 ## Splits the whole-terrain map [param flat] ([param w] x [param h] texels, [param ch] values a
@@ -2653,7 +2714,7 @@ func _holes_changed(rect: Rect2i) -> void:
 	if not is_streaming() and _body != null and whole == (_hole_count > 0):
 		_build_collision()
 	_queue_edit_flush(grown, "holes")
-	_region_sync() # the edited holes back into the store
+	_region_sync_rect(grown, ["holes"]) # the edited holes into the store
 
 
 ## The ground data's texels that lie on a hole get no ground (code -2): the near-camera field
