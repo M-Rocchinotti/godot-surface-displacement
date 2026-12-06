@@ -18,6 +18,7 @@ between sessions.
    cuts the fragment-sampler count toward WebGL's 16-unit limit (field ~19→7, chunk ~17→12).
    - 1a. The detail field (`gads_field.gdshaderinc`) + its GDScript upload.
    - 1b. The layered surface material (`gads_core.gdshaderinc` layer1_/layer2_) used by terrain chunks.
+   - 1c. The layered material's main layer folded into the arrays (slice 0): 12 → 8 own samplers.
    - Dynamic `sampler2DArray` indexing is legal on all three renderers, so the unrolled
      `GADS_LAYER_LOD`/`GADS_LAYER_GRAD` branch macros collapse to a direct array lookup.
 2. **Splat / control map.** Per-texel layer selection + blend (a control texture), so many layers can
@@ -87,10 +88,54 @@ Not code: **maturity** — shipped projects, community, longevity.
     16. Desktop/headless `gl_compatibility` has more than 16 units and hides this — only a browser
     reproduces it. So the demo keeps its single-material web fallback (`demo_builder.gd:build_hills`),
     and "multi-layer terrain on the web" remains open.
-  - **Fix path (Stage 1c, not done).** Fold the base layer into the arrays too (base + 3 all carried by
-    the four `layer_*` `sampler2DArray`s instead of base using separate `albedo/normal/orm/height`
-    2D textures): 12 → 8 own samplers, which plus the GLES3 built-ins should fit 16. Re-verify in a
-    browser (not on desktop GL) before claiming the web path works.
+  - **Fix path:** Stage 1c below (done in code; browser re-verification still pending).
+- **Stage 1c: done in code, browser verification pending.** The layered surface material carries its
+  main layer in the arrays: slice 0 of `layer_albedo`/`layer_normal`/`layer_orm`/`layer_height` is the
+  main layer, slices 1-3 the extra layers, and the layered variants (`#ifdef GADS_LAYERED`) no longer
+  declare `albedo/normal/orm/height_texture`. The single-layer variants are untouched (same
+  declarations, same arithmetic).
+  - **Measured sampler counts** (the variants' `Shader.get_shader_uniform_list()`, material samplers):
+    layered world/triplanar **12 → 8**; layered UV 13 → 9, of which `vector_displacement_texture` is
+    declared for the CPU bake but never sampled (a logic test checks that), so the linker drops it;
+    single-layer variants 6 (7 UV) unchanged; the field 7. Plus the two global samplers every GADS
+    shader declares (`gads_dfg`, `gads_deform`).
+  - **GLES3 built-ins (from the engine's `scene.glsl` embedded in the 4.7.2 binary, not from a dumped
+    program).** Fragment samplers and their units (`texunit:-N` = MAX_TEXTURE_IMAGE_UNITS - N):
+    `radiance_map` -2 (sky), the shadow map -3 (directional, omni or spot, one per pass),
+    `lightmap_textures`/`shadowmask_textures` -4/-5 (lightmaps only), `color_buffer`/`depth_buffer`
+    -6/-7 (only active when a shader reads the screen; GADS does not), `refprobe1/2_texture` -8/-9
+    (reflection probes), `ltc_lut1/2` -10/-11 (area lights). Material textures take units from 0.
+    So in a scene without lightmaps the chunk needs at most 10 (own + globals) + 6 = 16 units, and
+    its units 0..9 overlap only what the browser-verified field's 0..8 already overlap plus unit 9
+    (`depth_buffer`, inactive). That is an argument, not a measurement: the generated GLES3
+    program could not be inspected here and no browser was available.
+  - **Demo:** the web fallback stays (`demo_builder.gd:build_hills`), now behind
+    `WEB_LAYERED_TERRAIN := false`; flip it and test the Web export in a real browser (look for
+    `SceneShaderGLES3: Program linking failed`) before switching.
+  - **Compatibility:** `GADSMaterials` keeps every slice's source textures as `gads_layer_sources`
+    metadata, because a parameter the shader does not declare is kept in memory but not saved
+    (measured: a `ShaderMaterial` saved with an undeclared texture parameter writes nothing for it).
+    `GADSMaterials.get_texture()` reads a main map from either place (bake, exporter, GI proxy,
+    profiler, Validate Setup use it), `set_texture()` rebuilds that channel's array
+    (`GADSSurface.set_height_texture()`), and `upgrade_layered()` turns a material saved with the
+    1b three-slice arrays into the new layout (called by `GADSManager` registration and by
+    `GADSTerrain3D`). Mips and colour space are as in 1a: each slice keeps its imported mip chain,
+    albedo is `source_color` (sRGB), normal/ORM/height linear. The cost: the main layer's maps are
+    now uncompressed RGBA8/RF slices like the extra layers', and maps of different sizes are
+    resized to the largest (the demo's are all 1024).
+  - **Tests:** logic tests check every layered variant declares <= 8 own samplers and no main maps;
+    the render tests draw a layered material with no active extra layer against the plain variant
+    on the demo's imported rock textures (mean difference 0.00029); the terrain tests check slice 0,
+    a save/load round trip (main maps and the bake's height texture survive) and the upgrade of a
+    1b-layout material. Full suite (`tests/run_all.py`, GTX 1080, with another
+    checkout's tests sharing the GPU): 14/15 suites pass (logic 171, render 134, field 60, bake 241,
+    terrain 178, Compatibility 7, Mobile 7); visual regression fails only `material_lab` /
+    `material_lab_tessellation`, which fail with the same numbers on the commit before Stage 1c
+    (mean 0.0008 / 0.0017, worst block 0.061 / 0.180) and pass when run alone (`--only`), so that is
+    pre-existing and order-dependent, not this change. The layered Hills shot moved from 0.0001 (before)
+    to 0.0006-0.0007 mean (limit 0.003, worst block 0.0018-0.0038): the main layer now samples
+    decompressed RGBA8/RF slices instead of its VRAM-compressed 2D textures. The reference images are
+    unchanged.
 - **Stage 3 is being done in increments; 3a (region foundation) is done.** The terrain now
   partitions its maps — the heightmap source (`_src`), the splat source (`_splat`), the holes and
   the per-vertex caches (`_heights`/`_w1`/`_w2`) — into a sparse grid of fixed-size regions, keyed

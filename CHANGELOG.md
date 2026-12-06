@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Layered materials carry their main layer in the texture arrays (terrain parity Stage 1c).**
+  The four `layer_*` `sampler2DArray`s now hold the main layer as slice 0 and the extra layers as
+  slices 1-3, and the layered variants no longer declare `albedo_texture` / `normal_texture` /
+  `orm_texture` / `height_texture`: a layered fragment shader declares 8 samplers of its own
+  instead of 12 (measured from the variants' uniform lists; single-layer variants unchanged at 6).
+  Each slice keeps its texture's imported mips and colour space as before. The main maps' source
+  textures are kept as `gads_layer_sources` metadata (an undeclared shader parameter is not saved)
+  and read through the new `GADSMaterials.get_texture()`; `GADSMaterials.set_texture()` rebuilds
+  a channel's array, and `GADSMaterials.upgrade_layered()` converts a layered material saved with
+  the old three-slice arrays (run by `GADSManager` and `GADSTerrain3D`). The bake, the exporter,
+  GI proxies, the profiler and Validate Setup read the main maps through `get_texture()`.
+  Whether the layered terrain now links in a browser is not verified yet: the demo keeps its
+  single-material web fallback behind `WEB_LAYERED_TERRAIN`.
+
 ### Fixed
 
 - **A `GADSManager` no longer costs a GPU readback per spawned mesh.** With `prop_geometry` off

@@ -136,11 +136,14 @@ what the engine allows:
   needs a ground bake saved from the editor (Bake Ground with Forward+ or Mobile) and stays off
   without one; a GADSTerrain3D makes its own ground data and works there.
 - **Web / Compatibility texture-unit limit.** WebGL2 guarantees only 16 fragment texture units,
-  and a three-layer `GADSTerrain3D` chunk (or any three-material layered material) plus its detail
-  field need more, so they do not render on the web export. Single- and dual-material surfaces,
-  parallax, baked and runtime-tessellated meshes all stay within the limit and work on the web
-  (the demo's terrain falls back to one material there). For multi-layer terrain on the web, use
-  the Forward+ or Mobile renderer (desktop and phones are unaffected).
+  shared with the renderer's own (sky, shadows, reflection probes, area lights). A layered
+  material (a `GADSTerrain3D` chunk) used to declare 12 samplers of its own and failed to link in
+  the browser; since Stage 1c its main layer rides in the layer texture arrays and it declares 8
+  (the detail field, verified in a browser, declares 7). Whether the layered terrain now renders
+  in a browser is **not yet verified**, so the demo still falls back to one material and no
+  detail field on the web (`WEB_LAYERED_TERRAIN` in `demo/scenes/demo_builder.gd` turns the
+  layered terrain on there). Single-material surfaces, parallax, baked and runtime-tessellated
+  meshes stay within the limit and work on the web; desktop and phones are unaffected.
 - Height maps with more than 8 bits (EXR, or a 16-bit PNG imported as **GADS Height Map**:
   Godot's own importer reads 16-bit PNGs as 8 bits). 8-bit height maps work but terrace visibly
   once displaced by more than a few centimetres.
@@ -364,9 +367,18 @@ A layer lies where its mask is: a vertex colour channel or everywhere (`layer_ma
 times `layer_amount[]`, times a band of the surface's up-facing when `layer_slope[].y >
 layer_slope[].x` (`(0.6, 0.85)`: tops only, for moss or snow). Within the mask the higher relief
 wins (height-aware blending: sand fills the gaps between stones before it covers them), with a
-transition `layer_blend_width[]` high. The layers share one texture array per channel
-(`layer_albedo`, `layer_normal`, `layer_orm`, `layer_height` as `sampler2DArray`), so a four-layer
-material samples through four units and stays within WebGL's 16-unit limit. The march, the
+transition `layer_blend_width[]` high. All four layers share one texture array per channel
+(`layer_albedo`, `layer_normal`, `layer_orm`, `layer_height` as `sampler2DArray`): slice 0 is the
+main layer, slices 1-3 the extra layers, each keeping its texture's imported mips (sRGB albedo,
+linear normal, ORM and height). A layered variant therefore declares no `albedo_texture` /
+`normal_texture` / `orm_texture` / `height_texture` of its own and binds 8 texture units of its
+own instead of 12. The slices share a resolution (the largest map's, at most 2048), so maps of
+different sizes are resized to it. `GADSMaterials` keeps every slice's source texture as the
+material's `gads_layer_sources` metadata (an undeclared parameter is not saved with the material):
+read a main map with `GADSMaterials.get_texture(material, "height_texture")` and change one with
+`GADSMaterials.set_texture()`, which rebuilds that array (`GADSSurface.set_height_texture()` does).
+A layered material saved before this layout (three-slice arrays) is upgraded when a `GADSManager`
+registers it or a `GADSTerrain3D` uses it (`GADSMaterials.upgrade_layered()`). The march, the
 self-shadow and the shading follow the blended relief; GADSManager presets switch layered materials
 like any other. A baked mesh (`GADSMeshInstance3D`) bakes the blended relief of the first two extra
 layers into its geometry. **Paint Layers** (below) paints the vertex colour masks in the viewport.

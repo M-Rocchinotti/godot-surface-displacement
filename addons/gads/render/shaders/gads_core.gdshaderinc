@@ -53,8 +53,9 @@
 
 // The main layer's four maps. A layered variant (GADS_LAYERED) does not declare them: there the main
 // layer is slice 0 of the layer_* sampler2DArrays (see the layers group), so its fragment shader
-// binds 8 own texture units instead of 12 and fits WebGL2's 16 with the engine's built-ins (terrain
-// parity plan, Stage 1c). The material still carries the textures as parameters (GADSMaterials).
+// declares 8 own samplers instead of 12, to leave room in WebGL2's 16 units for the engine's
+// built-ins (terrain parity plan, Stage 1c; not yet verified in a browser). GADSMaterials keeps the
+// source textures (GADSMaterials.get_texture).
 group_uniforms albedo;
 #ifndef GADS_LAYERED
 uniform sampler2D albedo_texture : source_color, hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
