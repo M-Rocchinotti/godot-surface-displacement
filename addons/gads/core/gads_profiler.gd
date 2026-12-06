@@ -79,7 +79,7 @@ static func collect(root: Node, camera: Camera3D = null) -> Dictionary:
 		if node is GeometryInstance3D or node.is_class("CSGShape3D") or node.is_class("GridMap"):
 			for m in GADSMaterials.materials_of(node):
 				if GADSMaterials.is_gads_material(m):
-					var tex := (m as ShaderMaterial).get_shader_parameter("height_texture") as Texture2D
+					var tex := GADSMaterials.get_texture(m as ShaderMaterial, "height_texture")
 					if tex != null:
 						height_textures[tex] = true
 	var totals := {"objects": report["objects"].size(), "base_triangles": 0, "generated_triangles": 0, "active_triangles": 0,

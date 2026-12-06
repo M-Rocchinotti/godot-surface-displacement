@@ -6,6 +6,10 @@ extends RefCounted
 ## GADSManager node, and "views" metadata: view name -> [camera position, look target].
 
 const TEX := "res://demo/textures/"
+## The Hills terrain on the Compatibility (web) renderer: false keeps the single-material fallback
+## (no detail field); true draws the three layers and the field as on desktop. Stays false until the
+## layered terrain is verified in a browser (docs/TERRAIN_PARITY_PLAN.md, Stage 1c).
+const WEB_LAYERED_TERRAIN := false
 const SCENE_NAMES: Array[String] = ["Gravel path", "Cobblestone street", "Rocky ground", "Brick wall and props", "Hills and tracks", "Cliff", "Material lab"]
 const Rover := preload("res://demo/scenes/demo_rover.gd")
 const VIEW_NAMES: Array[String] = ["Eye level", "Grazing", "Overview"]
@@ -457,11 +461,13 @@ static func build_hills() -> Node3D:
 	terrain.vertex_spacing = 0.5
 	terrain.chunk_quads = 64
 	terrain.layers = [ground, rock, gravel] as Array[ShaderMaterial]
-	# WebGL (the Compatibility renderer) caps a fragment shader at 16 texture units; a three-layer
-	# terrain chunk and its detail field each need more, so there the terrain shows one material and
-	# no detail field. Desktop (Forward+) and phones (Mobile) use all three layers and the field.
+	# WebGL (the Compatibility renderer) caps a fragment shader at 16 texture units. Before Stage 1c a
+	# three-layer terrain chunk overflowed them in the browser, so there the terrain shows one material
+	# and no detail field. Stage 1c cut the chunk to 8 own samplers (the browser-verified field has 7),
+	# but that is not verified in a browser yet: set WEB_LAYERED_TERRAIN to try the layered terrain on
+	# the web. Desktop (Forward+) and phones (Mobile) always use all three layers and the field.
 	# (Test by the renderer, not get_rendering_device(), which is also null in a --headless run.)
-	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+	if RenderingServer.get_current_rendering_method() == "gl_compatibility" and not WEB_LAYERED_TERRAIN:
 		terrain.material = ground
 		terrain.detail_field = false
 	terrain.slope_range = Vector2(22.0, 32.0)

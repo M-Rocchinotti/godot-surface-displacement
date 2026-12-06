@@ -92,7 +92,7 @@ static func _check_material(m: ShaderMaterial, node: Node) -> Array:
 	var issues := []
 	var label := "%s on %s" % [m.resource_name if not m.resource_name.is_empty() else "GADS material", node.name]
 	var info := GADSMaterials.parse(m.shader)
-	var height := m.get_shader_parameter("height_texture") as Texture2D
+	var height := GADSMaterials.get_texture(m, "height_texture")
 	var vector := m.get_shader_parameter("vector_displacement_texture") as Texture2D if info.get("mapping", -1) == GADSMaterials.Mapping.UV else null
 	var vector_on := vector != null and float(GADSMaterials.get_param(m, "vector_displacement_m")) > 0.0
 	if vector_on:
@@ -123,7 +123,7 @@ static func _check_material(m: ShaderMaterial, node: Node) -> Array:
 	if float(GADSMaterials.get_param(m, "detail_height_m")) > 0.0 and m.get_shader_parameter("detail_height_texture") == null:
 		issues.append(_issue("warning", "%s: detail_height_m is set but there is no detail_height_texture; the relief is only lowered by half of it." % label))
 	for key in ["albedo_texture", "normal_texture", "orm_texture", "detail_height_texture", "detail_normal_texture"]:
-		var tex := m.get_shader_parameter(key) as Texture2D
+		var tex := GADSMaterials.get_texture(m, key)
 		if tex != null and tex.get_image() != null and not tex.get_image().has_mipmaps():
 			issues.append(_issue("warning", "%s: %s has no mipmaps." % [label, key]))
 	if info.get("depth_write", false) or m.get_meta(&"gads_depth_write", false):

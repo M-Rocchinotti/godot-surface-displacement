@@ -380,6 +380,8 @@ func rebuild() -> void:
 	else:
 		_region_sync() # partition the freshly read maps into the region store
 	_material = material if material != null else GADSMaterials.combine_layers(layers.slice(0, MAX_LAYERS))
+	if _material is ShaderMaterial:
+		GADSMaterials.upgrade_layered(_material as ShaderMaterial)
 	if not is_streaming():
 		var levels := _levels()
 		for cz in (_nz - 1) / chunk_quads:

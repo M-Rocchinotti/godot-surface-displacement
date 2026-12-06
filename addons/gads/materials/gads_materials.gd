@@ -300,8 +300,9 @@ static func create(mapping: Mapping, textures: Dictionary, params := {}, quality
 ## layer is a Dictionary: textures under "albedo", "normal", "orm", "height"; settings "height_m",
 ## "scale" (repeats per main repeat), "mask" ([enum LayerMask], where it lies; default its own
 ## channel R, G, B by order), "amount" (default 1), "slope" (Vector2 band of the surface's
-## up-facing, e.g. (0.6, 0.85) for tops only), "blend_width", "tint", "normal_strength". The layers
-## share one [Texture2DArray] per channel, so a four-layer material still fits WebGL's 16-unit limit.
+## up-facing, e.g. (0.6, 0.85) for tops only), "blend_width", "tint", "normal_strength". All four
+## layers (the main one as slice 0) share one [Texture2DArray] per channel, so the layered shader
+## binds 8 texture units of its own (see [method _apply_layer_arrays]).
 static func create_layered(mapping: Mapping, textures: Dictionary, params: Dictionary, layers: Array,
 		quality := Quality.POM_SELF_SHADOW, depth_write := false) -> ShaderMaterial:
 	var material := create(mapping, textures, params, quality, depth_write)
@@ -348,19 +349,93 @@ static func combine_layers(materials: Array, masks: Array = [LayerMask.VERTEX_R,
 	return out
 
 
-## Packs the textures and settings of [param layers] (each a Dictionary as [method create_layered]
-## documents; at most [constant LAYERED_LAYERS] used, the rest of the slots left inactive) into
-## [param material]'s layer_* array uniforms: one [Texture2DArray] per channel (via
-## [method build_layer_array], so every layer samples through a single texture unit) and one array
-## per per-layer scalar. Unused slots get amount 0, so the shader skips them. The per-layer height
-## textures are also kept as the "gads_layer_heights" metadata: the bake ([GADSMeshBaker]) reads
-## each height map on the CPU and so needs the source textures, which the packed array does not
-## expose at their own resolution.
+## The main-layer texture parameters a layered material carries as slice 0 of its layer_* arrays
+## (channel name -> parameter), and each channel's array format and empty-slice fill (the main
+## maps' hint defaults: white albedo, ORM and height, a flat normal).
+const LAYER_CHANNELS := {
+	"albedo": ["albedo_texture", Image.FORMAT_RGBA8, Color(1, 1, 1, 1)],
+	"normal": ["normal_texture", Image.FORMAT_RGBA8, Color(0.5, 0.5, 1, 1)],
+	"orm": ["orm_texture", Image.FORMAT_RGBA8, Color(1, 1, 1, 1)],
+	"height": ["height_texture", Image.FORMAT_RF, Color(1, 1, 1, 1)],
+}
+
+
+## A texture parameter of a GADS material ("albedo_texture", "height_texture", ...), or null. A
+## layered variant does not declare the main layer's four maps (they are slice 0 of its texture
+## arrays), so a saved layered material keeps them only in its "gads_layer_sources" metadata; this
+## reads either, so code that needs the source texture (bakes, exports) works on both.
+static func get_texture(material: ShaderMaterial, name: String) -> Texture2D:
+	var tex := material.get_shader_parameter(name) as Texture2D
+	if tex != null:
+		return tex
+	var sources: Dictionary = material.get_meta(&"gads_layer_sources", {})
+	for channel: String in LAYER_CHANNELS:
+		if LAYER_CHANNELS[channel][0] == name:
+			var list: Array = sources.get(channel, [])
+			return list[0] as Texture2D if not list.is_empty() else null
+	return null
+
+
+## Sets a texture parameter of a GADS material. On a layered material a main-layer map
+## ("albedo_texture", "normal_texture", "orm_texture", "height_texture") lives in slice 0 of the
+## layer array, so that channel's array is rebuilt too.
+static func set_texture(material: ShaderMaterial, name: String, texture: Texture2D) -> void:
+	material.set_shader_parameter(name, texture)
+	if not parse(material.shader).get("layered", false) or not material.has_meta(&"gads_layer_sources"):
+		return
+	var sources: Dictionary = material.get_meta(&"gads_layer_sources")
+	for channel: String in LAYER_CHANNELS:
+		if LAYER_CHANNELS[channel][0] == name:
+			var list: Array = (sources.get(channel, []) as Array).duplicate()
+			list.resize(LAYERED_LAYERS + 1)
+			list[0] = texture
+			sources[channel] = list
+			material.set_shader_parameter("layer_" + channel, build_layer_array(list, LAYER_CHANNELS[channel][1], LAYER_CHANNELS[channel][2]))
+			material.set_meta(&"gads_layer_sources", sources)
+			return
+
+
+## Brings a layered material saved before the main layer moved into the texture arrays (arrays of
+## [constant LAYERED_LAYERS] slices, the main maps as separate textures) to the current layout:
+## each array gets the main map as slice 0, the old slices after it. Returns true if it changed
+## anything. Called for every material a [GADSManager] registers and by [GADSTerrain3D]; a material
+## already in the current layout (or not layered) is left alone.
+static func upgrade_layered(material: ShaderMaterial) -> bool:
+	if material == null or not parse(material.shader).get("layered", false):
+		return false
+	var old := material.get_shader_parameter("layer_albedo") as Texture2DArray
+	if old == null or old.get_layers() != LAYERED_LAYERS:
+		return false
+	var sources := {}
+	for channel: String in LAYER_CHANNELS:
+		var spec: Array = LAYER_CHANNELS[channel]
+		var list: Array[Texture2D] = [material.get_shader_parameter(spec[0]) as Texture2D]
+		var arr := material.get_shader_parameter("layer_" + channel) as Texture2DArray
+		for i in LAYERED_LAYERS:
+			var img: Image = arr.get_layer_data(i) if arr != null and i < arr.get_layers() else null
+			list.append(ImageTexture.create_from_image(img) if img != null and not img.is_empty() else null)
+		sources[channel] = list
+		material.set_shader_parameter("layer_" + channel, build_layer_array(list, spec[1], spec[2]))
+	material.set_meta(&"gads_layer_sources", sources)
+	return true
+
+
+## Packs the main layer's maps and the textures and settings of [param layers] (each a Dictionary
+## as [method create_layered] documents; at most [constant LAYERED_LAYERS] used, the rest of the
+## slots left inactive) into [param material]'s layer_* array uniforms: one [Texture2DArray] per
+## channel (via [method build_layer_array]) whose slice 0 is the main layer (the material's
+## albedo/normal/orm/height_texture) and slices 1.. the extra layers, so the layered fragment shader
+## needs no texture unit of its own for the main maps (Stage 1c: 8 own units, not 12), and one
+## array per per-layer scalar. Unused slots get amount 0, so the shader skips them. The source
+## textures of every slice are kept as the "gads_layer_sources" metadata (the layered variant does
+## not declare the main maps, so a saved material would otherwise lose them; see
+## [method get_texture]), and the extra layers' height textures as "gads_layer_heights": the bake
+## ([GADSMeshBaker]) reads each height map on the CPU at its own resolution.
 static func _apply_layer_arrays(material: ShaderMaterial, layers: Array) -> void:
-	var albedos: Array[Texture2D] = []
-	var normals: Array[Texture2D] = []
-	var orms: Array[Texture2D] = []
-	var heights: Array[Texture2D] = []
+	var albedos: Array[Texture2D] = [get_texture(material, "albedo_texture")]
+	var normals: Array[Texture2D] = [get_texture(material, "normal_texture")]
+	var orms: Array[Texture2D] = [get_texture(material, "orm_texture")]
+	var heights: Array[Texture2D] = [get_texture(material, "height_texture")]
 	var height_m := PackedFloat32Array()
 	var scale := PackedFloat32Array()
 	var mask_channel := PackedInt32Array()
@@ -384,11 +459,10 @@ static func _apply_layer_arrays(material: ShaderMaterial, layers: Array) -> void
 		blend_width.append(float(layer.get("blend_width", LAYER_PARAMETER_DEFAULTS["blend_width"])))
 		normal_strength.append(float(layer.get("normal_strength", LAYER_PARAMETER_DEFAULTS["normal_strength"])))
 		tint.append(_layer_tint_vec4(layer.get("tint", Color.WHITE)))
-	# Fill colours match the main maps' old hint defaults: white albedo/ORM/height, a flat normal.
-	material.set_shader_parameter("layer_albedo", build_layer_array(albedos, Image.FORMAT_RGBA8, Color(1, 1, 1, 1)))
-	material.set_shader_parameter("layer_normal", build_layer_array(normals, Image.FORMAT_RGBA8, Color(0.5, 0.5, 1, 1)))
-	material.set_shader_parameter("layer_orm", build_layer_array(orms, Image.FORMAT_RGBA8, Color(1, 1, 1, 1)))
-	material.set_shader_parameter("layer_height", build_layer_array(heights, Image.FORMAT_RF, Color(1, 1, 1, 1)))
+	var sources := {"albedo": albedos, "normal": normals, "orm": orms, "height": heights}
+	for channel: String in LAYER_CHANNELS:
+		var spec: Array = LAYER_CHANNELS[channel]
+		material.set_shader_parameter("layer_" + channel, build_layer_array(sources[channel], spec[1], spec[2]))
 	material.set_shader_parameter("layer_height_m", height_m)
 	material.set_shader_parameter("layer_scale", scale)
 	material.set_shader_parameter("layer_mask_channel", mask_channel)
@@ -397,7 +471,8 @@ static func _apply_layer_arrays(material: ShaderMaterial, layers: Array) -> void
 	material.set_shader_parameter("layer_blend_width", blend_width)
 	material.set_shader_parameter("layer_normal_strength", normal_strength)
 	material.set_shader_parameter("layer_tint", tint)
-	material.set_meta(&"gads_layer_heights", heights.duplicate())
+	material.set_meta(&"gads_layer_heights", heights.slice(1))
+	material.set_meta(&"gads_layer_sources", sources.duplicate(true))
 
 
 ## A layer tint as a linear vec4 for the layer_tint array, which -- unlike the single-layer

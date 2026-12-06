@@ -95,7 +95,7 @@ static func displacement_of(material: Material) -> Dictionary:
 		return {}
 	var sm := material as ShaderMaterial
 	var mapping: int = GADSMaterials.parse(sm.shader)["mapping"]
-	var height := sm.get_shader_parameter("height_texture") as Texture2D
+	var height := GADSMaterials.get_texture(sm, "height_texture")
 	var height_m: float = GADSMaterials.get_param(sm, "height_m")
 	var vector := sm.get_shader_parameter("vector_displacement_texture") as Texture2D if mapping == GADSMaterials.Mapping.UV else null
 	var vector_m: float = GADSMaterials.get_param(sm, "vector_displacement_m") if vector != null else 0.0

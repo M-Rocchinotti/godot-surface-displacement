@@ -99,6 +99,6 @@ func get_material_depth() -> float:
 ## node that uses them.
 func set_height_texture(texture: Texture2D, depth_m := -1.0) -> void:
 	for m in get_materials():
-		m.set_shader_parameter("height_texture", texture)
+		GADSMaterials.set_texture(m, "height_texture", texture)
 		if depth_m >= 0.0:
 			m.set_shader_parameter("height_m", depth_m)

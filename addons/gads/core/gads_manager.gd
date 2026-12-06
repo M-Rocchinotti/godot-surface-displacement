@@ -612,6 +612,8 @@ func _register_materials(materials: Array) -> void:
 		if not GADSMaterials.is_gads_material(material):
 			continue
 		_materials[material.get_instance_id()] = weakref(material)
+		# A layered material saved before Stage 1c carries its main maps outside the texture arrays.
+		GADSMaterials.upgrade_layered(material as ShaderMaterial)
 		if switch:
 			if not quality_known:
 				quality = get_effective_settings().get_quality()

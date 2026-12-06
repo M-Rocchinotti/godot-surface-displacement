@@ -76,13 +76,13 @@ static func to_standard(material: Material) -> StandardMaterial3D:
 	out.resource_name = material.resource_name
 	var tint: Color = GADSMaterials.get_param(sm, "albedo_tint")
 	out.albedo_color = tint
-	out.albedo_texture = sm.get_shader_parameter("albedo_texture") as Texture2D
-	var normal := sm.get_shader_parameter("normal_texture") as Texture2D
+	out.albedo_texture = GADSMaterials.get_texture(sm, "albedo_texture")
+	var normal := GADSMaterials.get_texture(sm, "normal_texture")
 	if normal != null:
 		out.normal_enabled = true
 		out.normal_texture = normal
 		out.normal_scale = GADSMaterials.get_param(sm, "normal_strength")
-	var orm := sm.get_shader_parameter("orm_texture") as Texture2D
+	var orm := GADSMaterials.get_texture(sm, "orm_texture")
 	out.roughness = GADSMaterials.get_param(sm, "roughness_scale")
 	out.metallic = GADSMaterials.get_param(sm, "metallic_scale")
 	out.metallic_specular = GADSMaterials.get_param(sm, "specular")

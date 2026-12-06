@@ -51,21 +51,33 @@
 #define GADS_SAMPLE(tex, uv, ddx, ddy) texture(tex, uv)
 #endif
 
+// The main layer's four maps. A layered variant (GADS_LAYERED) does not declare them: there the main
+// layer is slice 0 of the layer_* sampler2DArrays (see the layers group), so its fragment shader
+// binds 8 own texture units instead of 12 and fits WebGL2's 16 with the engine's built-ins (terrain
+// parity plan, Stage 1c). The material still carries the textures as parameters (GADSMaterials).
 group_uniforms albedo;
+#ifndef GADS_LAYERED
 uniform sampler2D albedo_texture : source_color, hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+#endif
 uniform vec4 albedo_tint : source_color = vec4(1.0);
 group_uniforms normal;
+#ifndef GADS_LAYERED
 uniform sampler2D normal_texture : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+#endif
 uniform float normal_strength : hint_range(0.0, 4.0) = 1.0;
 group_uniforms orm;
 // Poly Haven "arm" / Godot ORM packing: R = ambient occlusion, G = roughness, B = metallic.
+#ifndef GADS_LAYERED
 uniform sampler2D orm_texture : hint_default_white, filter_linear_mipmap_anisotropic, repeat_enable;
+#endif
 uniform float ao_strength : hint_range(0.0, 1.0) = 1.0;
 uniform float roughness_scale : hint_range(0.0, 2.0) = 1.0;
 uniform float metallic_scale : hint_range(0.0, 1.0) = 0.0;
 uniform float specular : hint_range(0.0, 1.0) = 0.5;
 group_uniforms height;
+#ifndef GADS_LAYERED
 uniform sampler2D height_texture : hint_default_white, filter_linear_mipmap, repeat_enable;
+#endif
 uniform float height_m : hint_range(0.0, 0.5, 0.0005) = 0.03;
 uniform float height_center : hint_range(0.0, 1.0) = 1.0;
 uniform vec2 height_remap = vec2(0.0, 1.0);
@@ -131,11 +143,15 @@ uniform float weather_response : hint_range(0.0, 1.0) = 1.0;
 // layer_blend_width[i] is the height range of the transition. Each layer has its own slice of the
 // texture arrays and its own depth, tiled layer_scale[i] times per main repeat.
 #define GADS_LAYERED_LAYERS 3
+// Slice of the main layer in the layer_* arrays; extra layer i is slice i + 1.
+#define GADS_MAIN_SLICE 0.0
 group_uniforms layers;
-// One array texture per channel (all layers share a resolution; built by GADSMaterials from the
-// per-material textures): one texture unit each instead of one per layer, so the fragment shader
-// stays within the Compatibility renderer's 16-unit limit and the layer count is no longer capped
-// by it. The hints match the main maps and the field (gads_field.gdshaderinc).
+// One array texture per channel holding the main layer (slice 0) and the extra layers (slices 1..3);
+// all slices share a resolution; built by GADSMaterials from the per-material textures, each slice
+// keeping its texture's imported mips. One texture unit each instead of one per layer (and none for
+// the main maps), so the fragment shader stays within the Compatibility renderer's 16-unit limit.
+// The hints match the main maps' and the field's (gads_field.gdshaderinc): source_color on albedo
+// only, so normal, ORM and height stay linear.
 uniform sampler2DArray layer_albedo : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2DArray layer_normal : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2DArray layer_orm : filter_linear_mipmap_anisotropic, repeat_enable;
@@ -250,8 +266,35 @@ float gads_remap(float h) {
 
 // The main height map's remapped height (0..1) at uv on mip level lod, through the custom height
 // hook when there is one.
+// Size (texels) of the main height and normal maps: their own textures, or (layered) the arrays
+// that carry them as slice 0.
+vec2 gads_main_height_size() {
+#ifdef GADS_LAYERED
+	return vec2(textureSize(layer_height, 0).xy);
+#else
+	return vec2(textureSize(height_texture, 0));
+#endif
+}
+
+vec2 gads_main_normal_size() {
+#ifdef GADS_LAYERED
+	return vec2(textureSize(layer_normal, 0).xy);
+#else
+	return vec2(textureSize(normal_texture, 0));
+#endif
+}
+
+// The main height map's raw height at uv on mip level lod (>= 0).
+float gads_main_height_raw(vec2 uv, float lod) {
+#ifdef GADS_LAYERED
+	return textureLod(layer_height, vec3(uv, GADS_MAIN_SLICE), lod).r;
+#else
+	return textureLod(height_texture, uv, lod).r;
+#endif
+}
+
 float gads_main_height(vec2 uv, float lod) {
-	float h = gads_remap(textureLod(height_texture, uv, max(lod, 0.0)).r);
+	float h = gads_remap(gads_main_height_raw(uv, max(lod, 0.0)));
 #ifdef GADS_CUSTOM_HEIGHT
 	h = clamp(gads_custom_height(uv, h), 0.0, 1.0);
 #endif
@@ -306,7 +349,7 @@ float gads_main_relief(vec2 uv, float lod, out float h) {
 	h = gads_main_height(uv, lod);
 	float relief = height_m * (h - height_center);
 	if (detail_height_m > 0.0) {
-		float texels = detail_scale * float(textureSize(detail_height_texture, 0).x) / float(textureSize(height_texture, 0).x);
+		float texels = detail_scale * float(textureSize(detail_height_texture, 0).x) / gads_main_height_size().x;
 		float detail = textureLod(detail_height_texture, uv * detail_scale, max(lod + log2(texels), 0.0)).r;
 		relief += detail_height_m * (detail - 0.5);
 	}
@@ -316,7 +359,7 @@ float gads_main_relief(vec2 uv, float lod, out float h) {
 #ifdef GADS_LAYERED
 // The mip level of a layer's map that matches level lod of the main height map.
 float gads_layer_lod(float lod, vec2 layer_size, float scale) {
-	return max(lod + log2(scale * layer_size.x / float(textureSize(height_texture, 0).x)), 0.0);
+	return max(lod + log2(scale * layer_size.x / gads_main_height_size().x), 0.0);
 }
 
 // Weight of a layer of height `above` over the layer below of height `below`, for mask m: 0 at
@@ -422,7 +465,7 @@ float gads_layered_relief(vec2 uv, float lod, vec4 arg, out vec3 t) {
 		if (m <= 0.0) {
 			continue;
 		}
-		float hi = textureLod(layer_height, vec3(uv * layer_scale[i], float(i)),
+		float hi = textureLod(layer_height, vec3(uv * layer_scale[i], float(i + 1)),
 				gads_layer_lod(lod, vec2(textureSize(layer_height, 0).xy), layer_scale[i])).r;
 		t[i] = gads_height_blend(h, hi, m, layer_blend_width[i]);
 		relief = mix(relief, layer_height_m[i] * (hi - height_center), t[i]);
@@ -490,9 +533,16 @@ float gads_slab_bottom(GADS_RELIEF_ARG arg) {
 // layer's, or the layers blended with the weights their heights give at level lod.
 void gads_sample_surface(vec2 uv, vec2 ddx, vec2 ddy, float lod, GADS_RELIEF_ARG arg, out vec3 albedo, out vec3 orm,
 		out vec3 nm) {
+#ifdef GADS_LAYERED
+	vec3 main_coord = vec3(uv, GADS_MAIN_SLICE);
+	albedo = GADS_SAMPLE(layer_albedo, main_coord, ddx, ddy).rgb;
+	orm = GADS_SAMPLE(layer_orm, main_coord, ddx, ddy).rgb;
+	nm = GADS_SAMPLE(layer_normal, main_coord, ddx, ddy).rgb;
+#else
 	albedo = GADS_SAMPLE(albedo_texture, uv, ddx, ddy).rgb;
 	orm = GADS_SAMPLE(orm_texture, uv, ddx, ddy).rgb;
 	nm = GADS_SAMPLE(normal_texture, uv, ddx, ddy).rgb;
+#endif
 #ifdef GADS_LAYERED
 	albedo *= albedo_tint.rgb;
 	vec3 t;
@@ -504,7 +554,7 @@ void gads_sample_surface(vec2 uv, vec2 ddx, vec2 ddy, float lod, GADS_RELIEF_ARG
 			continue;
 		}
 		vec2 s = layer_scale[i] * vec2(1.0);
-		vec3 coord = vec3(uv * s, float(i));
+		vec3 coord = vec3(uv * s, float(i + 1));
 		albedo = mix(albedo, textureGrad(layer_albedo, coord, ddx * s, ddy * s).rgb * layer_tint[i].rgb, t[i]);
 		orm = mix(orm, textureGrad(layer_orm, coord, ddx * s, ddy * s).rgb, t[i]);
 		n.xy = mix(n.xy, (textureGrad(layer_normal, coord, ddx * s, ddy * s).rg * 2.0 - 1.0) * layer_normal_strength[i], t[i]);
@@ -518,8 +568,12 @@ void gads_sample_surface(vec2 uv, vec2 ddx, vec2 ddy, float lod, GADS_RELIEF_ARG
 // The normal-map sample (packed) averaged over a footprint of level lod of the main height map:
 // the main layer's, or the layers blended.
 vec3 gads_normal_at_lod(vec2 uv, float lod, GADS_RELIEF_ARG arg) {
-	float main_lod = max(lod + log2(float(textureSize(normal_texture, 0).x) / float(textureSize(height_texture, 0).x)), 0.0);
+	float main_lod = max(lod + log2(gads_main_normal_size().x / gads_main_height_size().x), 0.0);
+#ifdef GADS_LAYERED
+	vec3 nm = textureLod(layer_normal, vec3(uv, GADS_MAIN_SLICE), main_lod).rgb;
+#else
 	vec3 nm = textureLod(normal_texture, uv, main_lod).rgb;
+#endif
 #ifdef GADS_LAYERED
 	vec3 t;
 	gads_layered_relief(uv, lod, arg, t);
@@ -529,7 +583,7 @@ vec3 gads_normal_at_lod(vec2 uv, float lod, GADS_RELIEF_ARG arg) {
 			continue;
 		}
 		float li = gads_layer_lod(lod, vec2(textureSize(layer_normal, 0).xy), layer_scale[i]);
-		n = mix(n, (textureLod(layer_normal, vec3(uv * layer_scale[i], float(i)), li).rg * 2.0 - 1.0) * layer_normal_strength[i], t[i]);
+		n = mix(n, (textureLod(layer_normal, vec3(uv * layer_scale[i], float(i + 1)), li).rg * 2.0 - 1.0) * layer_normal_strength[i], t[i]);
 	}
 	n = n / max(1.0, length(n));
 	nm = vec3(n * 0.5 + 0.5, 1.0);
@@ -567,7 +621,7 @@ vec3 gads_add_detail_normal(vec3 main_rgb, vec2 uv, vec2 ddx, vec2 ddy) {
 // a bias. Negative where the map is magnified: each sample clamps it to its own map, so the
 // detail layer (finer texels) keeps its own level.
 float gads_march_lod(GADSPlane p) {
-	vec2 size = vec2(textureSize(height_texture, 0));
+	vec2 size = gads_main_height_size();
 	vec2 dx = p.ddx * size;
 	vec2 dy = p.ddy * size;
 	float rho2 = max(dot(dx, dx), dot(dy, dy));
@@ -587,7 +641,7 @@ vec2 gads_duv_dz(GADSPlane p, vec3 n, vec3 v) {
 // Hill 2012), packed like a sample. Where the triangles are smaller than a pixel both samples are
 // the same and the detail is flat: the geometry's own normal shades.
 vec3 gads_detail_normal(vec3 fine, GADSPlane p, vec2 uv, GADS_RELIEF_ARG arg) {
-	vec2 size = vec2(textureSize(height_texture, 0));
+	vec2 size = gads_main_height_size();
 	vec2 dx = p.ddx * size;
 	vec2 dy = p.ddy * size;
 	float pixel_lod = 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-12));
