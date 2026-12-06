@@ -985,6 +985,14 @@ func test_split_screen() -> void:
 	var share_b := ring0_share(img_b, 20)
 	print("  innermost ring under the cameras: main %.2f, extra %.2f" % [share_a, share_b])
 	check(share_a > 0.9 and share_b > 0.9, "each viewport shows the field's innermost ring under its own camera")
+	# Without ground (a runtime bake running) the view's pebbles hide too, not only the main window's.
+	check(view_particles.visible, "the view's pebbles show while the field has ground")
+	f._baking = true
+	await h.frames(2)
+	var hidden := not f.has_ground() and not view_particles.visible and not pebbles.get_particles().visible
+	f._baking = false
+	await h.frames(2)
+	check(hidden and view_particles.visible, "without ground the view's pebbles hide as the main window's do, and come back")
 	# The manager owns only the camera_layers bits of a mask: a layer the game toggles at runtime stays.
 	const GAME_LAYER := 1 << 3
 	cam_a.cull_mask &= ~GAME_LAYER

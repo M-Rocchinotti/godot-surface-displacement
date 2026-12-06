@@ -213,8 +213,11 @@ func _update_views(field: GADSDisplacementField3D) -> void:
 		var view_mesh := field.get_view_mesh_instance(cam)
 		if particles.layers != view_mesh.layers:
 			particles.layers = view_mesh.layers
-		# Hidden with the view (e.g. until its streamed ground is there).
-		particles.visible = view_mesh.visible
+		# Hidden with the view (e.g. until its streamed ground is there), and, as the main window,
+		# while the field has no ground at all (a runtime bake running, or a failed one).
+		var shown := view_mesh.visible and field.has_ground()
+		if particles.visible != shown:
+			particles.visible = shown
 		var version := field.get_view_parameters_version(cam)
 		if version != v["version"]:
 			v["version"] = version
