@@ -343,6 +343,11 @@ void fragment() {
 	bool depth_far_half = depth > 0.5;
 	float depth_r = depth_far_half ? 1.0 - depth : depth;
 	float depth_step = exp2(floor(log2(max(depth_r, 1e-30))) - 12.0);
+	if (depth_far_half) {
+		// 1 - depth is only known to the float spacing next to 1 (2^-24): a finer step would not
+		// round at all there (far away with a conventional depth range), so the passes could differ.
+		depth_step = max(depth_step, exp2(-21.0));
+	}
 	depth_r = round(depth_r / depth_step) * depth_step;
 	DEPTH = depth_far_half ? 1.0 - depth_r : depth_r;
 	if (IN_SHADOW_PASS) {
