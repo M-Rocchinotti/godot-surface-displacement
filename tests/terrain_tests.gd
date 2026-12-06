@@ -28,6 +28,7 @@ func _run() -> void:
 	await _test("persists_regions_to_files", test_region_persistence)
 	await _test("region_data_streams_by_distance", test_region_residency)
 	await _test("collision_streams_by_distance", test_collision_streaming)
+	await _test("sparse_terrain_refuses_edits", test_sparse_edit_refused)
 	await _test("streams_around_every_camera", test_streaming_cameras)
 	await _test("imports_heightmaps_as_regions", test_import_regions)
 	await _test("chunk_lods_and_skirts", test_lods)
@@ -719,6 +720,106 @@ func test_collision_streaming() -> void:
 	src.queue_free()
 	await process_frame
 	_clear_dir(dir)
+
+
+## Every region file's bytes under [param dir], by file name.
+static func _region_bytes(dir: String) -> Dictionary:
+	var out := {}
+	for f in _dir_files(dir, "region_", "res"):
+		out[f] = FileAccess.get_file_as_bytes(dir.path_join(f))
+	return out
+
+
+## Audit C1: a sparse (region-file streamed) terrain holds only its resident regions, so every edit
+## refuses (an error, nothing changed) instead of materialising the unloaded regions as flat ground;
+## save_regions() writes nothing back to its own directory and refuses another one. The region files
+## stay byte-identical, the store keeps only the resident tiles, and heights near the camera are
+## unchanged. (The errors are expected: run_all.py allows "refused on a sparse" for this suite.)
+func test_sparse_edit_refused() -> void:
+	var grass := layer_material(2.0, Color(0.2, 0.6, 0.2))
+	var rock := layer_material(4.0, Color(0.5, 0.5, 0.5))
+	var dir := "user://gads_sparse_edit"
+	var other := "user://gads_sparse_edit_other"
+	_clear_dir(dir)
+	_clear_dir(other)
+	var nx := 257
+	var src := GADSTerrain3D.new()
+	src.name = "SparseEditSrc"
+	src.heightmap = ImageTexture.create_from_image(_ramp_height(nx))
+	src.splatmap = ImageTexture.create_from_image(_gradient_splat(nx))
+	src.size = Vector2(128, 128)
+	src.height_scale = 20.0
+	src.vertex_spacing = 0.5
+	src.chunk_quads = 32
+	src.detail_field = false
+	src.layers = [grass, rock] as Array[ShaderMaterial]
+	src.region_size = 32.0
+	root.add_child(src)
+	check(src.save_regions(dir) == OK and _dir_files(dir, "region_", "res").size() == 16, "the source saved 16 region files")
+	src.queue_free()
+	var before := _region_bytes(dir)
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var cam := Camera3D.new()
+	holder.add_child(cam)
+	cam.position = Vector3(-56, 20, -56)
+	var t := GADSTerrain3D.new()
+	t.name = "SparseEdit"
+	t.height_scale = 20.0
+	t.vertex_spacing = 0.5
+	t.chunk_quads = 32
+	t.stream_radius = 20.0
+	t.detail_field = false
+	t.layers = [grass, rock] as Array[ShaderMaterial]
+	holder.add_child(t)
+	t.stream_camera = t.get_path_to(cam)
+	check(t.load_regions(dir) and t._sparse_active(), "the streaming terrain loaded the region files sparsely")
+	await _settle(t)
+	var resident: Array = t.get_resident_regions()
+	resident.sort()
+	var probe := Vector3(-50, 0, -50)
+	var h0 := t.get_height(probe)
+	var w0 := t.get_layer_weights(probe)
+	check(resident.size() > 0 and resident.size() < 16 and not is_nan(h0), "only some regions are resident (%d of 16)" % resident.size())
+	var tex := ImageTexture.create_from_image(Image.create(nx, nx, false, Image.FORMAT_RF))
+	var refused := [
+		["sculpt", t.sculpt(probe, 4.0, GADSSculpt.Mode.RAISE, 2.0)],
+		["paint_splatmap", t.paint_splatmap(probe, 4.0, 1)],
+		["flatten_path", t.flatten_path(PackedVector3Array([probe, probe + Vector3(8, 0, 0)]), 3.0)],
+		["cut_holes", t.cut_holes(probe, 3.0)],
+		["paint_colour", t.paint_colour(probe, 4.0, Color.RED)],
+		["paint_wetness", t.paint_wetness(probe, 4.0, 1.0)],
+		["erode", t.erode({"droplets": 100, "thermal_iterations": 1})],
+		["apply_heights", t.apply_heights(tex.get_image())],
+		["generate_heights", t.generate_heights("noise")],
+	]
+	for r: Array in refused:
+		check(r[1] == Rect2i(), "%s() refused (returned an empty rect)" % r[0])
+	t.make_heights_editable()
+	t.make_splat_editable()
+	t.make_surface_editable()
+	t.make_holes_editable()
+	t.set_height_region(Vector2i.ZERO, tex.get_image())
+	check(t.get_height_image() == null and t.get_splat_image() == null and t.get_hole_image() == null and t.get_surface_image() == null,
+		"the editable-map getters refuse (null)")
+	check(t.heightmap == null and t.splatmap == null and t.holes == null and t.surfacemap == null and t._sparse_active(),
+		"no whole map was materialised and the terrain is still sparse")
+	var after_res: Array = t.get_resident_regions()
+	after_res.sort()
+	check(after_res == resident, "the store still holds only the resident tiles (%s)" % [after_res])
+	check(t._src.is_empty() and t._splat.is_empty() and t._holes.is_empty(), "no whole-terrain array was allocated")
+	await _settle(t)
+	check(absf(t.get_height(probe) - h0) < 1e-6 and t.get_layer_weights(probe).distance_to(w0) < 1e-6, "heights and weights near the camera are unchanged")
+	check(t.save_regions(dir) == OK, "save_regions() to its own directory is OK (nothing to write)")
+	check(t.save_regions(other) == ERR_UNAVAILABLE and _dir_files(other, "region_", "res").is_empty(), "save_regions() elsewhere is refused and writes nothing")
+	check(_region_bytes(dir) == before, "every region file is byte-identical")
+	# Assigning a whole hole map leaves sparse residency, as the other map setters do (audit #23).
+	t.holes = ImageTexture.create_from_image(Image.create(nx, nx, false, Image.FORMAT_L8))
+	check(not t._sparse, "assigning a hole map leaves sparse residency")
+	holder.queue_free()
+	await process_frame
+	_clear_dir(dir)
+	_clear_dir(other)
 
 
 ## Split screen: a region-file-backed streaming terrain with a GADSManager extra camera at the far

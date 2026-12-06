@@ -28,7 +28,9 @@ extends Node3D
 ##   raise, lower, smooth and flatten the heights and paint the layers with a brush, in the editor
 ##   (undoable, saved into [member data_directory]) or while the game runs (craters, digging). The
 ##   heightmap and splat map become editable maps of one texel per vertex; only what a stroke
-##   touches is rebuilt.
+##   touches is rebuilt. A sparse terrain (region files loaded by [method load_regions] while
+##   streaming) cannot be edited: every edit method refuses with an error and changes nothing.
+##   Load the region files with [member stream_radius] = 0 to edit them, then save them again.
 ##
 ## The terrain is centred on the node, its size rounded to whole chunks. The detail field and
 ## deformation work in world space: keep the node unrotated and unscaled (moving it is fine; the
@@ -65,6 +67,8 @@ const MAX_STREAM_TASKS := 4
 	set(value):
 		holes = value
 		if not _swapping_edit_map:
+			if value != null:
+				_leave_sparse() # a whole hole map overrides region-file-backed residency
 			_queue_rebuild()
 ## Width and depth (m), rounded to whole chunks.
 @export var size := Vector2(256, 256):
@@ -411,6 +415,18 @@ func is_streaming() -> bool:
 ## whole-texture terrain or a non-streaming one keeps every map resident and this is false.
 func _sparse_active() -> bool:
 	return _sparse and is_streaming()
+
+
+## Editing a sparse terrain is not supported: only the resident regions are in memory, and every
+## editable map is a whole-terrain array, so an edit would materialise the regions that are not
+## loaded as flat ground (and [method save_regions] would write that over their files). Each edit
+## entry point asks this first: true (after an error naming [param what]) means "refuse, change
+## nothing". Load the region files on a terrain with [member stream_radius] = 0 (whole) to edit them.
+func _refuse_sparse_edit(what: String) -> bool:
+	if not _sparse_active():
+		return false
+	push_error("GADS: %s: %s refused on a sparse (region-file streamed) terrain: only the resident regions are loaded, an edit would flatten the rest. Load the regions with stream_radius = 0 to edit them." % [name, what])
+	return true
 
 
 # --- Queries ------------------------------------------------------------------------------------
@@ -834,6 +850,8 @@ func ground_data_error(rect := Rect2(), store := {}) -> float:
 ## slope and height rules and (next frame) the detail field's ground data follow. Returns the grid
 ## vertices it changed. Needs [member height_scale] above 0.
 func sculpt(world_position: Vector3, radius: float, mode: GADSSculpt.Mode, strength: float, flatten_to := NAN) -> Rect2i:
+	if _refuse_sparse_edit("sculpt()"):
+		return Rect2i()
 	if _nx < 2 or radius <= 0.0 or height_scale <= 0.0:
 		return Rect2i()
 	make_heights_editable()
@@ -855,6 +873,8 @@ func sculpt(world_position: Vector3, radius: float, mode: GADSSculpt.Mode, stren
 ## texel per vertex ([method make_splat_editable]; the slope and height rules and what
 ## [method paint_layer] painted are kept in it). Returns the grid vertices it changed.
 func paint_splatmap(world_position: Vector3, radius: float, layer: int, strength := 1.0) -> Rect2i:
+	if _refuse_sparse_edit("paint_splatmap()"):
+		return Rect2i()
 	if _nx < 2 or radius <= 0.0:
 		return Rect2i()
 	make_splat_editable()
@@ -915,6 +935,8 @@ func paint_wetness(world_position: Vector3, radius: float, amount: float, streng
 ## the binding, the region store and the map texture. [param channels]: bit 0..2 = R/G/B (colour),
 ## bit 3 = A (wetness).
 func _paint_surface(world_position: Vector3, radius: float, strength: float, falloff: float, target: Vector3, channels: int) -> Rect2i:
+	if _refuse_sparse_edit("paint_colour() / paint_wetness()"):
+		return Rect2i()
 	if _nx < 2 or radius <= 0.0:
 		return Rect2i()
 	make_surface_editable()
@@ -957,6 +979,8 @@ func _paint_surface(world_position: Vector3, radius: float, strength: float, fal
 ## move. Persistent like [method sculpt]. Returns the grid vertices it changed.
 ## [GADSTerrainPath3D] makes the points from a curve.
 func flatten_path(points: PackedVector3Array, width: float, falloff := 2.0, layer := -1, strength := 1.0) -> Rect2i:
+	if _refuse_sparse_edit("flatten_path()"):
+		return Rect2i()
 	if _nx < 2 or points.size() < 2 or height_scale <= 0.0 or width <= 0.0:
 		return Rect2i()
 	make_heights_editable()
@@ -1033,6 +1057,8 @@ func flatten_path(points: PackedVector3Array, width: float, falloff := 2.0, laye
 ## and 20 iterations of sliding at 38 degrees. Persistent like [method sculpt]. Returns the grid
 ## rectangle it changed (empty: nothing).
 func erode(params := {}) -> Rect2i:
+	if _refuse_sparse_edit("erode()"):
+		return Rect2i()
 	if _nx < 2 or height_scale <= 0.0:
 		return Rect2i()
 	return apply_heights(GADSProcedural.erode_image(get_height_image(), erosion_params(params)))
@@ -1053,6 +1079,8 @@ func erosion_params(params := {}) -> Dictionary:
 ## Replaces all heights by [param img] (one texel per vertex, as [method get_height_image]
 ## gives): persistent like [method sculpt]. Returns the grid rectangle it changed (empty: none).
 func apply_heights(img: Image) -> Rect2i:
+	if _refuse_sparse_edit("apply_heights()"):
+		return Rect2i()
 	if img == null or _nx < 2:
 		return Rect2i()
 	set_height_region(Vector2i.ZERO, img)
@@ -1065,6 +1093,8 @@ func apply_heights(img: Image) -> Rect2i:
 ## native library slower, by GADSProceduralGD). Persistent like [method sculpt]. Returns the grid
 ## rectangle it changed.
 func generate_heights(kind: String, params := {}) -> Rect2i:
+	if _refuse_sparse_edit("generate_heights()"):
+		return Rect2i()
 	if _nx < 2:
 		return Rect2i()
 	var n := clampi(maxi(_nx, _nz), 4, 8192)
@@ -1100,6 +1130,8 @@ func is_splat_editable() -> bool:
 ## Replaces [member heightmap] by an editable map with the same heights at every vertex (0..1 over
 ## [member height_scale], FORMAT_RF, one texel per vertex), unless it is one.
 func make_heights_editable() -> void:
+	if _refuse_sparse_edit("make_heights_editable()"):
+		return
 	_sync_maps()
 	if _nx < 2 or is_height_editable():
 		return
@@ -1121,6 +1153,8 @@ func make_heights_editable() -> void:
 ## the second layer, G: the third, FORMAT_RG8, one texel per vertex), unless it is one. The rules
 ## and the painted weights are kept in it.
 func make_splat_editable() -> void:
+	if _refuse_sparse_edit("make_splat_editable()"):
+		return
 	_sync_maps()
 	if _nx < 2 or is_splat_editable():
 		return
@@ -1148,6 +1182,8 @@ func make_splat_editable() -> void:
 
 ## The editable heights (FORMAT_RF, 0..1 over [member height_scale], one texel per vertex), a copy.
 func get_height_image() -> Image:
+	if _refuse_sparse_edit("get_height_image()"):
+		return null
 	make_heights_editable()
 	return _height_image() if not _src.is_empty() else null
 
@@ -1158,6 +1194,8 @@ func _height_image() -> Image:
 
 ## The editable splat map (FORMAT_RG8, one texel per vertex), a copy.
 func get_splat_image() -> Image:
+	if _refuse_sparse_edit("get_splat_image()"):
+		return null
 	make_splat_editable()
 	return _splat_image() if not _splat.is_empty() else null
 
@@ -1172,6 +1210,8 @@ func _splat_image() -> Image:
 ## heightmap with its top-left texel at grid vertex [param position], and updates the terrain
 ## there (the map's texture at once). The Sculpt tool's undo and redo.
 func set_height_region(position: Vector2i, region: Image) -> void:
+	if _refuse_sparse_edit("set_height_region()"):
+		return
 	make_heights_editable()
 	if _src.is_empty() or region == null:
 		return
@@ -1192,6 +1232,8 @@ func set_height_region(position: Vector2i, region: Image) -> void:
 ## map at grid vertex [param position] and updates the terrain there. The Paint tool's undo and
 ## redo.
 func set_splat_region(position: Vector2i, region: Image) -> void:
+	if _refuse_sparse_edit("set_splat_region()"):
+		return
 	make_splat_editable()
 	if _splat.is_empty() or region == null:
 		return
@@ -1214,6 +1256,8 @@ func is_surface_editable() -> bool:
 ## nothing on screen until a stroke paints into it. An existing surface map (a texture assigned or
 ## loaded) is fitted to the vertex grid first, so its colour and wetness are kept.
 func make_surface_editable() -> void:
+	if _refuse_sparse_edit("make_surface_editable()"):
+		return
 	_sync_maps()
 	if _nx < 2 or is_surface_editable():
 		return
@@ -1238,6 +1282,8 @@ func make_surface_editable() -> void:
 
 ## The editable surface map (FORMAT_RGBA8, one texel per vertex, RGB colour tint + A wetness), a copy.
 func get_surface_image() -> Image:
+	if _refuse_sparse_edit("get_surface_image()"):
+		return null
 	make_surface_editable()
 	return _surface_image() if not _surface.is_empty() else null
 
@@ -1252,6 +1298,8 @@ func _surface_image() -> Image:
 ## surface map at grid vertex [param position] and updates the terrain there. The Colour / Wetness
 ## brushes' undo and redo.
 func set_surface_region(position: Vector2i, region: Image) -> void:
+	if _refuse_sparse_edit("set_surface_region()"):
+		return
 	make_surface_editable()
 	if _surface.is_empty() or region == null:
 		return
@@ -1344,8 +1392,19 @@ func _edit_stem() -> String:
 ## per-region form of [method save_edited_maps]'s whole-map files; [method load_regions] reads them
 ## back. Works at runtime and in the editor (unlike [method save_edited_maps], which also rewrites
 ## the scene's resource references). Returns [constant OK], or the first save error. Writes nothing
-## and returns [constant OK] for a terrain with no maps (nothing to persist).
+## and returns [constant OK] for a terrain with no maps (nothing to persist). A sparse terrain
+## (streaming from region files) holds only its resident regions, unchanged: saving to its own
+## directory writes nothing and returns [constant OK]; saving elsewhere is refused
+## ([constant ERR_UNAVAILABLE]).
 func save_regions(dir := data_directory) -> Error:
+	if _sparse_active():
+		# The store holds only the resident tiles, unchanged from their files (edits are refused):
+		# nothing to write back, and a partial set elsewhere would be useless (or, over another set,
+		# destructive). Never write what is not held in full.
+		if dir.simplify_path() == _region_dir.simplify_path():
+			return OK
+		push_error("GADS: %s: save_regions() refused on a sparse (region-file streamed) terrain: only the resident regions are loaded. Copy the region files instead." % name)
+		return ERR_UNAVAILABLE
 	flush_edits() # fold any pending stroke into the maps before the store is read
 	if _regions.is_empty():
 		return OK
@@ -1914,6 +1973,8 @@ func _levels() -> int:
 ## Re-partitions the store from the current coalesced view. Called after every change to the maps,
 ## so _regions always equals the live maps split into the region grid.
 func _region_sync() -> void:
+	if _sparse_active():
+		return # the store is the resident region tiles, never a split of the (empty) whole maps
 	_regions.clear()
 	_region_dims.clear()
 	if not _src.is_empty():
@@ -2436,6 +2497,8 @@ func _is_hole_local(p: Vector2) -> bool:
 ## editable map of one texel per vertex ([method make_holes_editable]). Returns the grid vertices
 ## it changed.
 func cut_holes(world_position: Vector3, radius: float, fill := false) -> Rect2i:
+	if _refuse_sparse_edit("cut_holes()"):
+		return Rect2i()
 	if _nx < 2 or radius <= 0.0:
 		return Rect2i()
 	make_holes_editable()
@@ -2464,6 +2527,8 @@ func is_holes_editable() -> bool:
 ## Replaces [member holes] by an editable map with the same holes at every vertex (255: a hole,
 ## FORMAT_L8, one texel per vertex), unless it is one.
 func make_holes_editable() -> void:
+	if _refuse_sparse_edit("make_holes_editable()"):
+		return
 	_sync_maps()
 	if _nx < 2 or is_holes_editable():
 		return
@@ -2480,6 +2545,8 @@ func make_holes_editable() -> void:
 
 ## The editable hole map (FORMAT_L8, 255 where a vertex is in a hole, one texel per vertex), a copy.
 func get_hole_image() -> Image:
+	if _refuse_sparse_edit("get_hole_image()"):
+		return null
 	make_holes_editable()
 	return _hole_image()
 
@@ -2494,6 +2561,8 @@ func _hole_image() -> Image:
 ## Writes [param region] (as [method get_hole_image] has it) into the editable hole map at grid
 ## vertex [param position] and updates the terrain there. The hole brushes' undo and redo.
 func set_hole_region(position: Vector2i, region: Image) -> void:
+	if _refuse_sparse_edit("set_hole_region()"):
+		return
 	make_holes_editable()
 	if region == null:
 		return
