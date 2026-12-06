@@ -156,10 +156,13 @@ enum DebugView { OFF = 0, HIT_OFFSET = 1, COST = 2, RELIEF = 3, NORMALS = 4, SEL
 		_cameras_changed()
 ## Render layers reserved for keeping each camera's near field to itself while there are extra
 ## cameras: the lowest is the main camera's, the next ones go to [member extra_cameras] in order
-## (an extra camera beyond them gets no near field). The cameras' cull masks are set to see only
-## their own of these layers and restored when the extra cameras go; keep other objects off them.
+## (an extra camera beyond them is treated as parallax-only, with a warning). The cameras' cull masks
+## are set to see only their own of these layers (only these bits: other layers stay as the game
+## sets them, also at runtime) and these bits are restored when the extra cameras go; keep other
+## objects off them.
 @export_flags_3d_render var camera_layers := 0xF0000:
 	set(value):
+		_restore_masks() # the bits owned so far go back before other bits are owned
 		camera_layers = value
 		_cameras_changed()
 ## The most rings an extra camera's near field has (each ring doubles its reach; fewer rings cost
@@ -209,13 +212,16 @@ var _smoothed_ms := -1.0
 var _measuring := false
 var _budget_timer := 0.0
 var _limits_pushed := false
-## Cameras whose cull mask this node changed: instance id -> [camera, the mask before].
+## Cameras whose cull mask this node changed: instance id -> [camera, its camera_layers bits before,
+## the camera_layers they belong to]. Only those bits are owned (set every frame, restored).
 var _saved_masks := {}
-var _layer_warned := false
+## Extra cameras already warned about having no camera layer left: instance id -> true.
+var _layer_warned := {}
 
 ## Every camera other than the main ones that streaming terrains and bakes keep their data near
-## (extra and parallax-only cameras of the manager in the tree), see [method get_stream_cameras].
-static var _stream_cameras: Array[Camera3D] = []
+## (extra and parallax-only cameras), per manager in the tree: manager instance id ->
+## Array[Camera3D]; see [method get_stream_cameras].
+static var _stream_cameras := {}
 
 ## The most steps the adaptive quality takes below the preset.
 const ADAPT_MAX_LEVEL := 4
@@ -237,6 +243,8 @@ func _enter_tree() -> void:
 	GADSGlobals.ensure_registered()
 	if not Engine.is_editor_hint():
 		get_tree().node_added.connect(_on_node_added)
+		# Back in the tree (re-parented, or removed and added again): the cameras take effect again.
+		_cameras_changed.call_deferred()
 
 
 func _ready() -> void:
@@ -250,7 +258,14 @@ func _exit_tree() -> void:
 	remove_from_group(&"gads_manager")
 	_props.release_all()
 	_restore_masks()
-	_stream_cameras.clear()
+	_stream_cameras.erase(get_instance_id()) # only this manager's: another one keeps its cameras
+	if not Engine.is_editor_hint() and _has_extra_cameras():
+		for node in get_tree().get_nodes_in_group(&"gads_field"):
+			(node as GADSDisplacementField3D).set_views(0, [] as Array[Dictionary], extra_camera_levels)
+		# Another manager with cameras of its own hands the fields its views again.
+		for other in get_tree().get_nodes_in_group(&"gads_manager"):
+			if other != self:
+				(other as GADSManager)._cameras_changed.call_deferred()
 	if get_tree().node_added.is_connected(_on_node_added):
 		get_tree().node_added.disconnect(_on_node_added)
 
@@ -702,9 +717,9 @@ func get_view_cameras() -> Array[Dictionary]:
 			continue
 		seen[cam.get_instance_id()] = true
 		if out.size() + 1 >= bits.size():
-			if not _layer_warned:
-				_layer_warned = true
-				push_warning("GADS: more extra cameras than camera_layers leave room for; %s gets no near field." % cam.name)
+			if not _layer_warned.has(cam.get_instance_id()):
+				_layer_warned[cam.get_instance_id()] = true
+				push_warning("GADS: more extra cameras than camera_layers leave room for; %s gets no near field (parallax only)." % cam.name)
 			continue
 		out.append({"camera": cam, "layer": bits[out.size() + 1]})
 	return out
@@ -717,11 +732,16 @@ func get_main_view_layer() -> int:
 	return bits[0] if _has_extra_cameras() and not bits.is_empty() else 0
 
 
-## The extra and parallax-only cameras of the manager in the tree (they may include freed ones:
+## The extra and parallax-only cameras of the managers in the tree (they may include freed ones:
 ## check them with is_instance_valid). Streaming terrains and streamed bakes keep their data near
 ## these as well as near their own camera. Empty without a manager or extra cameras.
 static func get_stream_cameras() -> Array[Camera3D]:
-	return _stream_cameras
+	var out: Array[Camera3D] = []
+	for cams: Array in _stream_cameras.values():
+		for cam in cams:
+			if not out.has(cam):
+				out.append(cam)
+	return out
 
 
 func _has_extra_cameras() -> bool:
@@ -739,7 +759,6 @@ func _layer_bits() -> PackedInt32Array:
 func _cameras_changed() -> void:
 	if not is_inside_tree() or Engine.is_editor_hint():
 		return
-	_layer_warned = false
 	_push_views()
 	_update_cameras()
 	_update_processing()
@@ -750,10 +769,14 @@ func _cameras_changed() -> void:
 func _push_views() -> void:
 	if Engine.is_editor_hint() or not is_inside_tree():
 		return
-	_stream_cameras.clear()
+	var mine: Array[Camera3D] = []
 	for cam in extra_cameras + parallax_only_cameras:
-		if is_instance_valid(cam) and not _stream_cameras.has(cam):
-			_stream_cameras.append(cam)
+		if is_instance_valid(cam) and not mine.has(cam):
+			mine.append(cam)
+	if mine.is_empty():
+		_stream_cameras.erase(get_instance_id())
+	else:
+		_stream_cameras[get_instance_id()] = mine
 	var views := get_view_cameras()
 	var main_layer := get_main_view_layer()
 	for node in get_tree().get_nodes_in_group(&"gads_field"):
@@ -762,7 +785,8 @@ func _push_views() -> void:
 
 ## Drops freed cameras and keeps the cameras' cull masks to their own near field: a main camera
 ## (the one each field follows, and the viewport's) sees the main layer, an extra camera its own,
-## a parallax-only camera none of [member camera_layers].
+## a parallax-only camera (and an extra camera [member camera_layers] leave no room for) none of
+## [member camera_layers]. Only the [member camera_layers] bits of a mask are touched.
 func _update_cameras() -> void:
 	var stale := false
 	for cam in extra_cameras + parallax_only_cameras:
@@ -780,23 +804,25 @@ func _update_cameras() -> void:
 		for cam: Camera3D in mains:
 			if cam != null:
 				want[cam.get_instance_id()] = [cam, main_layer]
+		var with_view := {}
 		for view in get_view_cameras():
 			var cam: Camera3D = view["camera"]
 			want[cam.get_instance_id()] = [cam, view["layer"]]
-		for cam in parallax_only_cameras:
-			if is_instance_valid(cam):
+			with_view[cam.get_instance_id()] = true
+		# Parallax-only cameras, and extra cameras beyond the layers (get_view_cameras warned).
+		for cam in parallax_only_cameras + extra_cameras:
+			if is_instance_valid(cam) and not with_view.has(cam.get_instance_id()):
 				want[cam.get_instance_id()] = [cam, 0]
 	for id: int in _saved_masks.keys():
 		if not want.has(id):
-			var saved: Array = _saved_masks[id]
-			if is_instance_valid(saved[0]):
-				(saved[0] as Camera3D).cull_mask = saved[1]
+			_restore_mask(_saved_masks[id])
 			_saved_masks.erase(id)
 	for id: int in want:
 		var cam: Camera3D = want[id][0]
 		if not _saved_masks.has(id):
-			_saved_masks[id] = [cam, cam.cull_mask]
-		var mask: int = (int(_saved_masks[id][1]) & ~camera_layers) | int(want[id][1])
+			_saved_masks[id] = [cam, cam.cull_mask & camera_layers, camera_layers]
+		# The current mask, not the one saved: a layer the game toggles at runtime stays toggled.
+		var mask: int = (cam.cull_mask & ~camera_layers) | int(want[id][1])
 		if cam.cull_mask != mask:
 			cam.cull_mask = mask
 
@@ -811,6 +837,14 @@ static func _valid(cameras: Array[Camera3D]) -> Array[Camera3D]:
 
 func _restore_masks() -> void:
 	for saved: Array in _saved_masks.values():
-		if is_instance_valid(saved[0]):
-			(saved[0] as Camera3D).cull_mask = saved[1]
+		_restore_mask(saved)
 	_saved_masks.clear()
+
+
+## Gives a camera back the [member camera_layers] bits it had (an entry of _saved_masks); its other
+## bits stay as they are now.
+static func _restore_mask(saved: Array) -> void:
+	if is_instance_valid(saved[0]):
+		var cam := saved[0] as Camera3D
+		var owned := int(saved[2])
+		cam.cull_mask = (cam.cull_mask & ~owned) | (int(saved[1]) & owned)
