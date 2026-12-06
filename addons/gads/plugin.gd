@@ -135,6 +135,7 @@ func _exit_tree() -> void:
 	if _erode_task >= 0:
 		WorkerThreadPool.wait_for_task_completion(_erode_task) # its result is dropped
 		_erode_task = -1
+	GADSTerrainEdit.set_locked(_eroding, false)
 	_eroding = null
 	for item in MENUS:
 		remove_tool_menu_item(item)
@@ -1044,6 +1045,8 @@ func _terrain_dab(terrain: GADSTerrain3D, origin: Vector3, direction: Vector3) -
 	if not hit.is_finite():
 		return false
 	if _stroke_node == null:
+		if GADSTerrainEdit.refuses(terrain, "a brush stroke"):
+			return true # once per press (motion dabs only continue a stroke): no stroke, no undo step
 		_stroke_node = terrain
 		var paint := GADSSculpt.tool_paint
 		if paint == TerrainInspector.PAINT_COLOUR or paint == TerrainInspector.PAINT_WETNESS:
@@ -1150,7 +1153,7 @@ func edit_terrain_heights(terrain: GADSTerrain3D, action_name: String, edit: Cal
 ## the selection changes; while it runs the brushes and the other height edits leave that terrain
 ## alone, so the result overwrites nothing made meanwhile.
 func erode_terrain(terrain: GADSTerrain3D, params: Dictionary) -> void:
-	if terrain == null or _eroding != null:
+	if terrain == null or _eroding != null or GADSTerrainEdit.refuses(terrain, "Erode"):
 		return
 	if GADSProcedural.is_available() and not GADSProcedural.force_gdscript:
 		edit_terrain_heights(terrain, "Erode GADS Terrain", func() -> void: terrain.erode(params))
@@ -1163,6 +1166,7 @@ func erode_terrain(terrain: GADSTerrain3D, params: Dictionary) -> void:
 	var p := terrain.erosion_params(params)
 	var result := []
 	_eroding = terrain
+	GADSTerrainEdit.set_locked(terrain, true) # a road's Apply to Terrain waits for it too
 	_erode_task = WorkerThreadPool.add_task(func() -> void: result.append(GADSProcedural.erode_image(height, p)), false, "GADS terrain erosion")
 	_finish_erosion(weakref(self), weakref(terrain), _erode_task, result)
 
@@ -1185,6 +1189,7 @@ static func _finish_erosion(plugin_ref: WeakRef, terrain_ref: WeakRef, task: int
 	plugin.set("_erode_task", -1)
 	plugin.set("_eroding", null)
 	var terrain := terrain_ref.get_ref() as GADSTerrain3D
+	GADSTerrainEdit.set_locked(terrain, false)
 	if terrain != null and terrain.is_inside_tree() and not result.is_empty() and result[0] != null:
 		var img: Image = result[0]
 		plugin.call("edit_terrain_heights", terrain, "Erode GADS Terrain", func() -> void: terrain.apply_heights(img))
