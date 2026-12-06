@@ -59,6 +59,9 @@ var _dirty := true
 ## The field and parameter version last copied (see [method GADSDisplacementField3D.get_parameters_version]).
 var _copied_field_id := 0
 var _copied_version := -1
+## The field's extra-camera views (see [method GADSDisplacementField3D.set_views]): camera instance
+## id -> {"camera", "particles", "process", "version"}.
+var _views := {}
 
 
 func _enter_tree() -> void:
@@ -68,22 +71,27 @@ func _enter_tree() -> void:
 		_process_material.shader = PROCESS_SHADER
 		_pebble_material = ShaderMaterial.new()
 		_pebble_material.shader = PEBBLE_SHADER
-		_particles = GPUParticles3D.new()
-		_particles.name = "Pebbles"
-		_particles.top_level = true
-		_particles.local_coords = false
-		_particles.explosiveness = 1.0
-		_particles.lifetime = 3600.0
-		_particles.interpolate = false
-		_particles.fract_delta = false
-		# Process every frame (the default, 30 steps per second, would leave the new cells of a
-		# moved window empty or showing their old pebbles for a frame or more).
-		_particles.fixed_fps = 0
-		_particles.process_material = _process_material
-		_particles.draw_pass_1 = make_pebble_mesh(1)
-		_particles.material_override = _pebble_material
-		_particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		add_child(_particles, false, Node.INTERNAL_MODE_BACK)
+		_particles = _make_particles("Pebbles", _process_material, make_pebble_mesh(1))
+
+
+func _make_particles(node_name: String, process: ShaderMaterial, pebble_mesh: Mesh) -> GPUParticles3D:
+	var particles := GPUParticles3D.new()
+	particles.name = node_name
+	particles.top_level = true
+	particles.local_coords = false
+	particles.explosiveness = 1.0
+	particles.lifetime = 3600.0
+	particles.interpolate = false
+	particles.fract_delta = false
+	# Process every frame (the default, 30 steps per second, would leave the new cells of a
+	# moved window empty or showing their old pebbles for a frame or more).
+	particles.fixed_fps = 0
+	particles.process_material = process
+	particles.draw_pass_1 = pebble_mesh
+	particles.material_override = _pebble_material
+	particles.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(particles, false, Node.INTERNAL_MODE_BACK)
+	return particles
 
 
 func _exit_tree() -> void:
@@ -115,14 +123,10 @@ func _process(_delta: float) -> void:
 	if _dirty:
 		_dirty = false
 		_particles.amount = get_slot_count()
-		_process_material.set_shader_parameter("window_cells", get_window_cells())
-		_process_material.set_shader_parameter("per_cell", per_cell)
-		_process_material.set_shader_parameter("cell_size", cell_size)
-		_process_material.set_shader_parameter("radius", radius)
-		_process_material.set_shader_parameter("density", density)
-		_process_material.set_shader_parameter("size_range", size_range)
-		_process_material.set_shader_parameter("valley_bias", valley_bias)
-		_process_material.set_shader_parameter("layer_density", layer_density)
+		_apply_window_params(_process_material)
+		for v: Dictionary in _views.values():
+			(v["particles"] as GPUParticles3D).amount = get_slot_count()
+			_apply_window_params(v["process"])
 	# Only when the field changed them: setting texture parameters rebuilds the materials' uniform
 	# sets, which every frame would be wasted work.
 	if field.get_instance_id() != _copied_field_id or field.get_parameters_version() != _copied_version:
@@ -133,15 +137,83 @@ func _process(_delta: float) -> void:
 			_process_material.set_shader_parameter(param, source.get_shader_parameter(param))
 		for param: String in COPIED_TO_PEBBLES:
 			_pebble_material.set_shader_parameter(param, source.get_shader_parameter(param))
-	var p := cam.global_position
+	_place(_particles, _process_material, cam.global_position)
+	# Nothing to do with one camera (the field has no views).
+	if not _views.is_empty() or field.get_main_layer() != 0 or _particles.layers != 1:
+		_update_views(field)
+
+
+func _apply_window_params(process: ShaderMaterial) -> void:
+	process.set_shader_parameter("window_cells", get_window_cells())
+	process.set_shader_parameter("per_cell", per_cell)
+	process.set_shader_parameter("cell_size", cell_size)
+	process.set_shader_parameter("radius", radius)
+	process.set_shader_parameter("density", density)
+	process.set_shader_parameter("size_range", size_range)
+	process.set_shader_parameter("valley_bias", valley_bias)
+	process.set_shader_parameter("layer_density", layer_density)
+
+
+## Moves the window of [param particles] to camera position [param p].
+func _place(particles: GPUParticles3D, process: ShaderMaterial, p: Vector3) -> void:
 	var half := ceili(radius / cell_size)
 	var first := Vector2(floorf(p.x / cell_size) - half, floorf(p.z / cell_size) - half)
-	_process_material.set_shader_parameter("window_cell", first)
-	_process_material.set_shader_parameter("camera_position", p)
+	process.set_shader_parameter("window_cell", first)
+	process.set_shader_parameter("camera_position", p)
 	var extent := (half + 1) * cell_size
-	_particles.global_transform = Transform3D(Basis.IDENTITY, Vector3(p.x, 0.0, p.z))
+	particles.global_transform = Transform3D(Basis.IDENTITY, Vector3(p.x, 0.0, p.z))
 	var range_y := Vector2(p.y - 50.0, 100.0)
-	_particles.visibility_aabb = AABB(Vector3(-extent, range_y.x, -extent), Vector3(2.0 * extent, range_y.y, 2.0 * extent))
+	particles.visibility_aabb = AABB(Vector3(-extent, range_y.x, -extent), Vector3(2.0 * extent, range_y.y, 2.0 * extent))
+
+
+## The cell window of [param cam]'s view (its first cell), or the main window's with null.
+func get_window_cell(cam: Camera3D = null) -> Vector2:
+	var process := _process_material
+	if cam != null:
+		var v: Dictionary = _views.get(cam.get_instance_id(), {})
+		process = v.get("process")
+	return process.get_shader_parameter("window_cell") if process != null else Vector2.INF
+
+
+## The particles of [param cam]'s view (null: none).
+func get_view_particles(cam: Camera3D) -> GPUParticles3D:
+	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	return v.get("particles")
+
+
+## A window of pebbles per view of the field, on the view's layer, from the view's material.
+func _update_views(field: GADSDisplacementField3D) -> void:
+	var main_layers := field.get_main_layer() if field.get_main_layer() != 0 else 1
+	if _particles.layers != main_layers:
+		_particles.layers = main_layers
+	var cams := field.get_view_cameras()
+	var wanted := {}
+	for cam in cams:
+		wanted[cam.get_instance_id()] = cam
+	for id: int in _views.keys():
+		if not wanted.has(id):
+			(_views[id]["particles"] as Node).queue_free()
+			_views.erase(id)
+	for id: int in wanted:
+		var cam: Camera3D = wanted[id]
+		if not _views.has(id):
+			var process := _process_material.duplicate() as ShaderMaterial
+			var particles := _make_particles("PebblesView", process, _particles.draw_pass_1)
+			particles.amount = _particles.amount
+			_views[id] = {"camera": cam, "particles": particles, "process": process, "version": -1}
+		var v: Dictionary = _views[id]
+		var particles: GPUParticles3D = v["particles"]
+		var process: ShaderMaterial = v["process"]
+		var layer := field.get_view_mesh_instance(cam).layers
+		if particles.layers != layer:
+			particles.layers = layer
+		var version := field.get_view_parameters_version(cam)
+		if version != v["version"]:
+			v["version"] = version
+			var source := field.get_view_material(cam)
+			for param: String in COPIED_FROM_FIELD:
+				process.set_shader_parameter(param, source.get_shader_parameter(param))
+		_place(particles, process, cam.global_position)
 
 
 ## A pebble: an icosphere subdivided [param subdivisions] times (1 = 80 triangles) with smooth

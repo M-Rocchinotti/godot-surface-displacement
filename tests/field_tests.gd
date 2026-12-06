@@ -38,6 +38,7 @@ func _run() -> void:
 	await _test("surface_queries", test_surface_queries)
 	await _test("ground_bake_precision", test_ground_bake)
 	await _test("pebbles_stay_put", test_pebbles)
+	await _test("split_screen_cameras", test_split_screen)
 	await _test("lifetime_resize_viewports", test_lifetime)
 	await _test("demo_scenes_render", test_demo_scenes)
 	await _test("demo_camera_flies", test_demo_camera)
@@ -885,6 +886,117 @@ func test_pebbles() -> void:
 	print("  pebble pixels %d; pixels that changed when the camera moved 1.24 m: %d" % [pebble_px, changed])
 	check(pebble_px > 500, "pebbles are drawn around the camera")
 	check(changed == 0, "they stay exactly where they are when the camera (and the cell window) moves")
+
+
+# --- Split screen ------------------------------------------------------------------------------
+
+## The fraction of [param img]'s pixels within [param half] px of its centre that show the
+## innermost ring in the Field rings debug view (red).
+static func ring0_share(img: Image, half: int) -> float:
+	var c := Vector2i(img.get_width() / 2, img.get_height() / 2)
+	var n := 0
+	var red := 0
+	for y in range(c.y - half, c.y + half):
+		for x in range(c.x - half, c.x + half):
+			var p := img.get_pixel(x, y)
+			n += 1
+			if p.r > 0.5 and p.g < 0.5 and p.b < 0.5:
+				red += 1
+	return float(red) / n
+
+
+## Two viewports on one world (split screen), their top-down cameras 30 m apart: a GADSManager
+## extra camera gets its own copy of the field and pebbles around it, seen only by that camera; the
+## main camera keeps its own; one camera makes no copies; a parallax-only camera sees no field;
+## removing the camera restores everything.
+func test_split_screen() -> void:
+	h.new_debug_scene()
+	var gads := GADSManager.new()
+	gads.preset = GADSSettings.Preset.ULTRA
+	gads.debug_view = GADSManager.DebugView.FIELD_LEVELS
+	h.scene.add_child(gads)
+	var cam_a := add_top_camera(Vector2(0.3, -0.2), 0.02)
+	var f := add_field(Harness.make_wave_field(64), 1.0, 0.03, null)
+	f.camera = null # the viewport's camera
+	var pebbles := GADSPebbleScatter3D.new()
+	f.add_child(pebbles)
+	var second := SubViewport.new()
+	second.size = SIZE
+	second.use_hdr_2d = true
+	second.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	second.world_3d = h.viewport.find_world_3d()
+	root.add_child(second)
+	var cam_b := Camera3D.new()
+	cam_b.projection = Camera3D.PROJECTION_ORTHOGONAL
+	cam_b.keep_aspect = Camera3D.KEEP_HEIGHT
+	cam_b.size = SIZE.y * 0.02
+	cam_b.near = 0.1
+	cam_b.far = 50.0
+	second.add_child(cam_b)
+	cam_b.global_transform = Transform3D(Basis(Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(0, 1, 0)), Vector3(30.1, 20.0, 0.4))
+	cam_b.current = true
+	var mask_a := cam_a.cull_mask
+	var mask_b := cam_b.cull_mask
+	await h.frames(6)
+	# One camera: nothing extra.
+	check(f.get_child_count(true) == 2 and pebbles.get_child_count(true) == 1 and f.get_view_cameras().is_empty()
+			and f.get_mesh_instance().layers == 1 and pebbles.get_particles().layers == 1 and cam_a.cull_mask == mask_a,
+		"with one camera the field and scatter make no copies and change no layers or masks")
+	await RenderingServer.frame_post_draw
+	var b_alone := ring0_share(second.get_texture().get_image(), 20)
+	check(b_alone < 0.01, "without registering it, the second viewport shows no field around its camera (%.2f)" % b_alone)
+	# Split screen.
+	gads.add_camera(cam_b)
+	await h.frames(6)
+	var view_mesh := f.get_view_mesh_instance(cam_b)
+	var lv := f.get_view_levels(cam_b)
+	check(f.get_view_cameras() == ([cam_b] as Array[Camera3D]) and view_mesh != null and lv == mini(gads.extra_camera_levels, f.levels),
+		"the extra camera has its own view of the field (%d rings of %d)" % [lv, f.levels])
+	var origin_a := f.get_mesh_instance().global_position
+	var origin_b := view_mesh.global_position if view_mesh != null else Vector3.INF
+	check(origin_a == f.snapped_origin(cam_a.global_position) and origin_b == f.snapped_origin(cam_b.global_position, lv),
+		"each grid is centred on its own camera (%s, %s)" % [origin_a, origin_b])
+	var main_layer := f.get_main_layer()
+	var view_layer := view_mesh.layers if view_mesh != null else 0
+	check(main_layer != 0 and view_layer != 0 and main_layer != view_layer and f.get_mesh_instance().layers == main_layer,
+		"the two grids are on their own render layers")
+	check(cam_a.cull_mask & main_layer and not (cam_a.cull_mask & view_layer) and cam_b.cull_mask & view_layer and not (cam_b.cull_mask & main_layer)
+			and (cam_a.cull_mask & 1) and (cam_b.cull_mask & 1), "each camera sees its own grid, not the other's, and the rest of the world")
+	var window_a := pebbles.get_window_cell()
+	var window_b := pebbles.get_window_cell(cam_b)
+	var half := ceili(pebbles.radius / pebbles.cell_size)
+	var view_particles := pebbles.get_view_particles(cam_b)
+	check(window_a == Vector2(floorf(0.3) - half, floorf(-0.2) - half) and window_b == Vector2(floorf(30.1) - half, floorf(0.4) - half)
+			and view_particles != null and view_particles.layers == view_layer and pebbles.get_particles().layers == main_layer,
+		"the pebbles have a window around each camera, on its layer (%s, %s)" % [window_a, window_b])
+	var vm := f.get_view_material(cam_b)
+	check(vm != null and vm.get_shader_parameter("layer_height") == f.get_material().get_shader_parameter("layer_height")
+			and vm.shader == f.get_material().shader, "the view draws the field's layers with its shader")
+	var img_a := await h.capture()
+	var img_b := second.get_texture().get_image()
+	var share_a := ring0_share(img_a, 20)
+	var share_b := ring0_share(img_b, 20)
+	print("  innermost ring under the cameras: main %.2f, extra %.2f" % [share_a, share_b])
+	check(share_a > 0.9 and share_b > 0.9, "each viewport shows the field's innermost ring under its own camera")
+	# Presets reach the views: Off hides them, a preset change rebuilds them with fewer rings.
+	gads.preset = GADSSettings.Preset.OFF
+	await h.frames(4)
+	check(view_mesh != null and not view_mesh.is_visible_in_tree(), "a preset without the near field hides the view too")
+	gads.preset = GADSSettings.Preset.ULTRA
+	await h.frames(4)
+	# Parallax only: no view of its own, and it sees no field.
+	gads.add_camera(cam_b, false)
+	await h.frames(4)
+	check(f.get_view_cameras().is_empty() and pebbles.get_view_particles(cam_b) == null and not (cam_b.cull_mask & gads.camera_layers)
+			and (cam_b.cull_mask & 1), "a parallax-only camera has no view and sees none of the grids")
+	# Removed: everything back as with one camera.
+	gads.remove_camera(cam_b)
+	await h.frames(4)
+	check(f.get_child_count(true) == 2 and pebbles.get_child_count(true) == 1 and f.get_mesh_instance().layers == 1
+			and pebbles.get_particles().layers == 1 and cam_a.cull_mask == mask_a and cam_b.cull_mask == mask_b,
+		"removing the camera frees the copies and restores the layers and masks")
+	second.queue_free()
+	await h.frames(2)
 
 
 # --- 7. Lifetime --------------------------------------------------------------------------------

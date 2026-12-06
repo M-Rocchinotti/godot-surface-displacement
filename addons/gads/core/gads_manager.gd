@@ -138,6 +138,36 @@ enum DebugView { OFF = 0, HIT_OFFSET = 1, COST = 2, RELIEF = 3, NORMALS = 4, SEL
 	set(value):
 		prop_pixel_error = value
 		_props.pixel_error = value
+@export_group("Cameras")
+## More cameras that see the world (split screen, a second viewport sharing the World3D), each
+## with its own near-camera field and pebbles around it, visible only to that camera (see
+## [member camera_layers]). Runtime only; the editor viewport is not affected. Reassign the array
+## (or use [method add_camera]) for a change to take effect.
+@export var extra_cameras: Array[Camera3D] = []:
+	set(value):
+		extra_cameras = value
+		_cameras_changed()
+## Cameras that see the world with parallax only: no near field or pebbles of their own (cheap, for
+## a minimap or a security camera), and no other camera's either. Streaming terrains and bakes
+## still keep what is near them loaded.
+@export var parallax_only_cameras: Array[Camera3D] = []:
+	set(value):
+		parallax_only_cameras = value
+		_cameras_changed()
+## Render layers reserved for keeping each camera's near field to itself while there are extra
+## cameras: the lowest is the main camera's, the next ones go to [member extra_cameras] in order
+## (an extra camera beyond them gets no near field). The cameras' cull masks are set to see only
+## their own of these layers and restored when the extra cameras go; keep other objects off them.
+@export_flags_3d_render var camera_layers := 0xF0000:
+	set(value):
+		camera_layers = value
+		_cameras_changed()
+## The most rings an extra camera's near field has (each ring doubles its reach; fewer rings cost
+## less), at most the preset's.
+@export_range(2, 6) var extra_camera_levels := 2:
+	set(value):
+		extra_camera_levels = value
+		_cameras_changed()
 @export_group("Weather")
 ## Surface effects on every GADS material at once (each scaled by its weather_response): rain
 ## darkens and glosses surfaces, snow covers what faces up, puddles fill low relief on level
@@ -179,6 +209,13 @@ var _smoothed_ms := -1.0
 var _measuring := false
 var _budget_timer := 0.0
 var _limits_pushed := false
+## Cameras whose cull mask this node changed: instance id -> [camera, the mask before].
+var _saved_masks := {}
+var _layer_warned := false
+
+## Every camera other than the main ones that streaming terrains and bakes keep their data near
+## (extra and parallax-only cameras of the manager in the tree), see [method get_stream_cameras].
+static var _stream_cameras: Array[Camera3D] = []
 
 ## The most steps the adaptive quality takes below the preset.
 const ADAPT_MAX_LEVEL := 4
@@ -212,6 +249,8 @@ func _ready() -> void:
 func _exit_tree() -> void:
 	remove_from_group(&"gads_manager")
 	_props.release_all()
+	_restore_masks()
+	_stream_cameras.clear()
 	if get_tree().node_added.is_connected(_on_node_added):
 		get_tree().node_added.disconnect(_on_node_added)
 
@@ -467,6 +506,8 @@ func _process(delta: float) -> void:
 		if _budget_timer <= 0.0:
 			_budget_timer = 0.25
 			distribute_runtime_budget()
+	if not _saved_masks.is_empty() or _has_extra_cameras():
+		_update_cameras()
 
 
 func _measure_frame_ms(delta: float) -> float:
@@ -482,7 +523,7 @@ func _measure_frame_ms(delta: float) -> float:
 
 func _update_processing() -> void:
 	set_process(not Engine.is_editor_hint() and (adaptive_quality or runtime_triangle_budget > 0 or _adapt_level > 0 or _limits_pushed
-		or prop_geometry))
+		or prop_geometry or _has_extra_cameras() or not _saved_masks.is_empty()))
 
 
 ## Sets the weather: [member rain_wetness], [member snow_cover] and [member puddle_level] (0..1).
@@ -558,6 +599,7 @@ func apply() -> void:
 			scatter_node.visible = s.scatter_enabled
 			scatter_node.density = s.scatter_density
 			scatter_node.radius = s.scatter_radius
+		_push_views()
 	settings_changed.emit()
 
 
@@ -619,3 +661,156 @@ func _register_materials(materials: Array) -> void:
 				quality = get_effective_settings().get_quality()
 				quality_known = true
 			GADSMaterials.set_quality(material, quality)
+
+
+# --- Cameras ------------------------------------------------------------------------------------
+
+## Adds [param camera] as an extra camera: with [param near_field] it gets its own near-camera
+## field and pebbles ([member extra_cameras]), without them parallax only
+## ([member parallax_only_cameras]). Adding a camera again moves it to the other list.
+func add_camera(camera: Camera3D, near_field := true) -> void:
+	if camera == null:
+		return
+	var with_field := extra_cameras.duplicate()
+	var without := parallax_only_cameras.duplicate()
+	with_field.erase(camera)
+	without.erase(camera)
+	(with_field if near_field else without).append(camera)
+	extra_cameras = with_field
+	parallax_only_cameras = without
+
+
+## Removes [param camera] from the extra cameras (it keeps the cull mask it had before).
+func remove_camera(camera: Camera3D) -> void:
+	var with_field := extra_cameras.duplicate()
+	var without := parallax_only_cameras.duplicate()
+	with_field.erase(camera)
+	without.erase(camera)
+	extra_cameras = with_field
+	parallax_only_cameras = without
+
+
+## The extra cameras that have a near field of their own now (in [member extra_cameras]' order,
+## as many as [member camera_layers] leave room for), with their render layer:
+## [{"camera": Camera3D, "layer": int (a layer mask of one bit)}].
+func get_view_cameras() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	var bits := _layer_bits()
+	var seen := {}
+	for cam in extra_cameras:
+		if not is_instance_valid(cam) or seen.has(cam.get_instance_id()):
+			continue
+		seen[cam.get_instance_id()] = true
+		if out.size() + 1 >= bits.size():
+			if not _layer_warned:
+				_layer_warned = true
+				push_warning("GADS: more extra cameras than camera_layers leave room for; %s gets no near field." % cam.name)
+			continue
+		out.append({"camera": cam, "layer": bits[out.size() + 1]})
+	return out
+
+
+## The render layer (a one-bit mask) of the main cameras' near field while there are extra
+## cameras; 0 without extra cameras (nothing is changed then).
+func get_main_view_layer() -> int:
+	var bits := _layer_bits()
+	return bits[0] if _has_extra_cameras() and not bits.is_empty() else 0
+
+
+## The extra and parallax-only cameras of the manager in the tree (they may include freed ones:
+## check them with is_instance_valid). Streaming terrains and streamed bakes keep their data near
+## these as well as near their own camera. Empty without a manager or extra cameras.
+static func get_stream_cameras() -> Array[Camera3D]:
+	return _stream_cameras
+
+
+func _has_extra_cameras() -> bool:
+	return not extra_cameras.is_empty() or not parallax_only_cameras.is_empty()
+
+
+func _layer_bits() -> PackedInt32Array:
+	var bits := PackedInt32Array()
+	for i in 20:
+		if camera_layers & (1 << i):
+			bits.append(1 << i)
+	return bits
+
+
+func _cameras_changed() -> void:
+	if not is_inside_tree() or Engine.is_editor_hint():
+		return
+	_layer_warned = false
+	_push_views()
+	_update_cameras()
+	_update_processing()
+
+
+## Hands every field its views (the main layer and the extra cameras') and updates the cameras the
+## terrains stream around.
+func _push_views() -> void:
+	if Engine.is_editor_hint() or not is_inside_tree():
+		return
+	_stream_cameras.clear()
+	for cam in extra_cameras + parallax_only_cameras:
+		if is_instance_valid(cam) and not _stream_cameras.has(cam):
+			_stream_cameras.append(cam)
+	var views := get_view_cameras()
+	var main_layer := get_main_view_layer()
+	for node in get_tree().get_nodes_in_group(&"gads_field"):
+		(node as GADSDisplacementField3D).set_views(main_layer, views, extra_camera_levels)
+
+
+## Drops freed cameras and keeps the cameras' cull masks to their own near field: a main camera
+## (the one each field follows, and the viewport's) sees the main layer, an extra camera its own,
+## a parallax-only camera none of [member camera_layers].
+func _update_cameras() -> void:
+	var stale := false
+	for cam in extra_cameras + parallax_only_cameras:
+		stale = stale or not is_instance_valid(cam)
+	if stale:
+		extra_cameras = _valid(extra_cameras)
+		parallax_only_cameras = _valid(parallax_only_cameras)
+		return # the setters ran this again
+	var want := {} # instance id -> [camera, its layer bits]
+	var main_layer := get_main_view_layer()
+	if main_layer != 0:
+		var mains: Array = [get_viewport().get_camera_3d() if get_viewport() != null else null]
+		for node in get_tree().get_nodes_in_group(&"gads_field"):
+			mains.append((node as GADSDisplacementField3D).get_camera())
+		for cam: Camera3D in mains:
+			if cam != null:
+				want[cam.get_instance_id()] = [cam, main_layer]
+		for view in get_view_cameras():
+			var cam: Camera3D = view["camera"]
+			want[cam.get_instance_id()] = [cam, view["layer"]]
+		for cam in parallax_only_cameras:
+			if is_instance_valid(cam):
+				want[cam.get_instance_id()] = [cam, 0]
+	for id: int in _saved_masks.keys():
+		if not want.has(id):
+			var saved: Array = _saved_masks[id]
+			if is_instance_valid(saved[0]):
+				(saved[0] as Camera3D).cull_mask = saved[1]
+			_saved_masks.erase(id)
+	for id: int in want:
+		var cam: Camera3D = want[id][0]
+		if not _saved_masks.has(id):
+			_saved_masks[id] = [cam, cam.cull_mask]
+		var mask: int = (int(_saved_masks[id][1]) & ~camera_layers) | int(want[id][1])
+		if cam.cull_mask != mask:
+			cam.cull_mask = mask
+
+
+static func _valid(cameras: Array[Camera3D]) -> Array[Camera3D]:
+	var out: Array[Camera3D] = []
+	for cam in cameras:
+		if is_instance_valid(cam):
+			out.append(cam)
+	return out
+
+
+func _restore_masks() -> void:
+	for saved: Array in _saved_masks.values():
+		if is_instance_valid(saved[0]):
+			(saved[0] as Camera3D).cull_mask = saved[1]
+	_saved_masks.clear()

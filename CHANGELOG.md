@@ -6,6 +6,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Several cameras: split screen and second viewports.** `GADSManager.extra_cameras` (or
+  `add_camera(camera)` / `remove_camera(camera)`) gives each extra camera its own copy of every
+  near-camera field (at most `extra_camera_levels` rings, default 2) and its own pebble window,
+  seen only by that camera: the copies sit on the render layers in `camera_layers` (17-20 by
+  default) and the manager sets the cameras' cull masks, restoring them when the cameras go.
+  `parallax_only_cameras` (`add_camera(camera, false)`) see the world with parallax only, without
+  any field. Streaming terrains keep the regions, chunks and collision near every registered
+  camera and build a detail-field ground window around each extra one; streamed bakes stay loaded
+  near any of them. With one camera nothing changes (no copies, no layer or mask changes).
+  Measured in the new `demo/split_screen.tscn` (GTX 1080, Ultra, 960 x 540 halves): the second
+  half costs 2.05-2.12 ms GPU with its own field against 1.22-1.36 ms parallax only. New field
+  API: `get_camera()`, `set_views()`, `get_view_cameras()`, `get_view_mesh_instance()`,
+  `get_view_material()`, `get_view_levels()`, `get_main_layer()`, `set_view_ground()`, and an
+  optional ring count on `get_reach()`, `get_snap()`, `get_fade_range()`, `get_morph_range()`,
+  `snapped_origin()`; scatter: `get_window_cell(camera)`, `get_view_particles(camera)`. Field and
+  terrain tests cover it (split screen with cameras 30 m apart; streaming around two corners).
+
 ### Changed
 
 - **Layered materials carry their main layer in the texture arrays (terrain parity Stage 1c).**
