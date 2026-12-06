@@ -105,6 +105,8 @@ var _mesh_dirty := true
 ## Rebuilding a Texture2DArray is costly (decompress + mipmaps) and yields a new object every time,
 ## so re-applying unchanged layers would needlessly re-upload them and bump the parameters version.
 var _layer_arrays := {}
+# Per layer, the data get_surface_height() reads (see _query_layer); [] until first needed.
+var _query_layers := []
 var _params_dirty := true
 ## Per-texel control map bound by GADSTerrain3D (see [method set_control_map]); null = the field
 ## keeps the ground bake's layer codes.
@@ -321,12 +323,18 @@ func _lv(lv: int) -> int:
 ## where the field does not displace. NAN outside the ground data. For gameplay on the relief:
 ## feet, decals, projectiles, picking.
 func get_surface_height(world_position: Vector3) -> float:
+	var deformation := GADSDeformationField.find_active(get_tree()) if is_inside_tree() else null
+	return _surface_height(world_position, deformation)
+
+
+## [method get_surface_height] with the deformation field resolved by the caller (once per query,
+## not per sample: [method raycast_surface] takes hundreds).
+func _surface_height(world_position: Vector3, deformation: GADSDeformationField) -> float:
 	var xz := Vector2(world_position.x, world_position.z)
 	if ground_bake == null or not ground_bake.get_rect().has_point(xz):
 		return NAN
-	var s := ground_bake.sample(xz)
-	var ground: float = s["height"]
-	var w: Color = s["weights"]
+	var w: Color = ground_bake._sample(xz, false)
+	var ground: float = ground_bake._s_height
 	var count := mini(layers.size(), MAX_LAYERS)
 	var sum := 0.0
 	for i in MAX_LAYERS:
@@ -344,13 +352,13 @@ func get_surface_height(world_position: Vector3) -> float:
 	for i in count:
 		if w[i] <= 0.001 or layers[i] == null:
 			continue
-		var hl := _layer_h(layers[i], xz)
+		var layer := _query_layer(i)
+		var hl := _cached_layer_h(layer, xz)
 		acc += w[i]
 		var t := height_blend(h_acc, hl, w[i] / acc, BLEND_WIDTH)
-		relief = lerpf(relief, float(_param(layers[i], "height_m")) * hl, t)
+		relief = lerpf(relief, float(layer[9]) * hl, t)
 		h_acc = lerpf(h_acc, hl, t)
 	relief *= acc
-	var deformation := GADSDeformationField.find_active(get_tree()) if is_inside_tree() else null
 	if deformation != null:
 		relief -= deformation.get_depth(world_position)
 	# Where the field dives (not displaceable) the ground's own surface shows.
@@ -381,8 +389,9 @@ func raycast_surface(from: Vector3, to: Vector3) -> Dictionary:
 	if length <= 0.0:
 		return {}
 	var steps := clampi(ceili(length / maxf(_finest_texel() * 0.5, 1e-4)), 1, 2048)
+	var deformation := GADSDeformationField.find_active(get_tree()) if is_inside_tree() else null
 	var above := func(p: Vector3) -> float:
-		var hgt := get_surface_height(p)
+		var hgt := _surface_height(p, deformation)
 		return p.y - hgt if not is_nan(hgt) else NAN
 	var t0 := 0.0
 	var g0: float = above.call(from)
@@ -456,6 +465,7 @@ func _layer_h(m: ShaderMaterial, xz: Vector2) -> float:
 
 ## Drops the CPU copy of [param tex] (its texture changed, or it is no longer a layer's).
 func _forget_height_image(tex: Texture2D) -> void:
+	_query_layers.clear()
 	var entry: Dictionary = _height_images.get(tex, {})
 	_height_images.erase(tex)
 	if not entry.is_empty() and is_instance_valid(tex) and tex.changed.is_connected(entry["forget"]):
@@ -489,6 +499,67 @@ func _layer_relief(m: ShaderMaterial, xz: Vector2) -> float:
 	var span := remap.y - remap.x
 	span = span if absf(span) >= 1e-5 else 1e-5
 	return float(_param(m, "height_m")) * clampf((h - remap.x) / span, 0.0, 1.0)
+
+
+## Layer [param i]'s query data, gathered once (dropped when the layers are applied again or a height
+## texture changes): [heights (PackedFloat32Array, mip 0), width, height, texture_size_m,
+## planar_offset_m, cos and sin of the rotation, height_remap, remap span, height_m, the material].
+func _query_layer(i: int) -> Array:
+	if i < _query_layers.size() and not (_query_layers[i] as Array).is_empty() and (_query_layers[i] as Array)[10] == layers[i]:
+		return _query_layers[i]
+	if _query_layers.size() < MAX_LAYERS:
+		_query_layers.resize(MAX_LAYERS)
+		for k in MAX_LAYERS:
+			if _query_layers[k] == null:
+				_query_layers[k] = []
+	var m: ShaderMaterial = layers[i]
+	var tex := GADSMaterials.get_texture(m, "height_texture")
+	var heights := PackedFloat32Array()
+	var w := 0
+	var h := 0
+	if tex != null:
+		_layer_relief(m, Vector2.ZERO) # reads (and watches) the CPU copy
+		var img: Image = (_height_images.get(tex, {}) as Dictionary).get("img")
+		if img != null:
+			heights = img.get_data().to_float32_array()
+			w = img.get_width()
+			h = img.get_height()
+	var rot := deg_to_rad(float(_param(m, "planar_rotation_deg")))
+	var remap: Vector2 = _param(m, "height_remap")
+	var span := remap.y - remap.x
+	span = span if absf(span) >= 1e-5 else 1e-5
+	var out := [heights, w, h, _param(m, "texture_size_m"), _param(m, "planar_offset_m"), cos(rot), sin(rot), remap, span,
+		float(_param(m, "height_m")), m]
+	_query_layers[i] = out
+	return out
+
+
+## [method _layer_h] from a [method _query_layer] entry: the same arithmetic, no lookups.
+static func _cached_layer_h(layer: Array, xz: Vector2) -> float:
+	var depth: float = layer[9]
+	var w: int = layer[1]
+	if absf(depth) <= 1e-9 or w == 0:
+		return 0.0
+	var size: Vector2 = layer[3]
+	var q := xz - (layer[4] as Vector2)
+	var c: float = layer[5]
+	var s: float = layer[6]
+	var uv := Vector2(c * q.x - s * q.y, s * q.x + c * q.y) / size
+	var heights: PackedFloat32Array = layer[0]
+	var hh: int = layer[2]
+	var x := uv.x * w - 0.5
+	var y := uv.y * hh - 0.5
+	var x0 := floori(x)
+	var y0 := floori(y)
+	var fx := x - x0
+	var fy := y - y0
+	var xa := posmod(x0, w)
+	var xb := posmod(x0 + 1, w)
+	var ya := posmod(y0, hh) * w
+	var yb := posmod(y0 + 1, hh) * w
+	var hv := lerpf(lerpf(heights[ya + xa], heights[ya + xb], fx), lerpf(heights[yb + xa], heights[yb + xb], fx), fy)
+	var remap: Vector2 = layer[7]
+	return depth * clampf((hv - remap.x) / float(layer[8]), 0.0, 1.0) / depth
 
 
 ## Bilinear sample with repeat wrap of [param img]'s red channel at [param uv] (texel centres at
@@ -822,6 +893,7 @@ static func _param(material: ShaderMaterial, name: String) -> Variant:
 
 
 func _apply_layers() -> void:
+	_query_layers.clear()
 	var count := mini(layers.size(), MAX_LAYERS)
 	var heights: Array[Texture2D] = []
 	var albedos: Array[Texture2D] = []

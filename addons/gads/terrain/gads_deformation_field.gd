@@ -106,11 +106,19 @@ func is_active() -> bool:
 ## The deformation field whose marks the GADS shaders draw (the first one that entered the tree,
 ## or the one [method make_active] chose), or null.
 static func find_active(tree: SceneTree) -> GADSDeformationField:
+	# The last answer while it still holds (no group array a query): gameplay asks per sample.
+	var last := _last_active.get_ref() as GADSDeformationField if _last_active != null else null
+	if last != null and last.is_inside_tree() and last.get_tree() == tree and last._owns_globals():
+		return last
 	for node in tree.get_nodes_in_group(&"gads_deformation"):
 		var f := node as GADSDeformationField
 		if f._owns_globals():
+			_last_active = weakref(f)
 			return f
 	return null
+
+
+static var _last_active: WeakRef
 
 
 ## Metres per texel.

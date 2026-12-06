@@ -54,60 +54,134 @@ func get_height_range() -> Vector2:
 ## Height (m), normal and field-layer weights at world [param xz], exactly as the field's shaders
 ## compute them (gads_ground.gdshaderinc): {"height": float, "normal": Vector3, "weights": Color}.
 func sample(xz: Vector2) -> Dictionary:
-	var size := get_size()
-	var t := (xz - origin) / texel_size - Vector2(0.5, 0.5)
-	var i0 := Vector2i(floori(t.x), floori(t.y))
-	var f := t - Vector2(i0)
-	var h := PackedFloat64Array()
-	h.resize(16)
-	var covered: Array[bool] = []
-	covered.resize(16)
-	var code := PackedInt32Array()
-	code.resize(16)
-	var covered_sum := 0.0
-	var covered_count := 0
-	for k in 16:
-		var p := i0 + Vector2i(k % 4 - 1, k / 4 - 1)
-		var pc := p.clamp(Vector2i.ZERO, size - Vector2i.ONE)
-		var d := data.get_pixel(pc.x, pc.y)
-		h[k] = height_min + (roundf(d.r * 255.0) * 256.0 + roundf(d.g * 255.0)) / 65535.0 * height_range
-		covered[k] = p == pc and d.a > 0.5
-		code[k] = roundi(d.b * 8.0)
-		if covered[k]:
-			covered_sum += h[k]
-			covered_count += 1
-	if covered_count > 0:
-		var fill := covered_sum / covered_count
-		for k in 16:
-			if not covered[k]:
-				h[k] = fill
-	var w: Array[Color] = []
-	var gradient: Array[Vector2] = []
-	for c: int in [5, 6, 9, 10]:
-		var ok := covered[c]
-		for n: int in [c - 1, c + 1, c - 4, c + 4]:
-			ok = ok and covered[n] and absf(h[n] - h[c]) <= step_limit
-		var one_hot := Color(0, 0, 0, 0)
-		if ok and code[c] >= 1 and code[c] <= 4:
-			one_hot[code[c] - 1] = 1.0
-		w.append(one_hot)
-		gradient.append(Vector2(h[c + 1] - h[c - 1], h[c + 4] - h[c - 4]) / (2.0 * texel_size))
-	var slope := gradient[0].lerp(gradient[1], f.x).lerp(gradient[2].lerp(gradient[3], f.x), f.y)
-	return {
-		"height": lerpf(lerpf(h[5], h[6], f.x), lerpf(h[9], h[10], f.x), f.y),
-		"normal": Vector3(-slope.x, 1.0, -slope.y).normalized(),
-		"weights": w[0].lerp(w[1], f.x).lerp(w[2].lerp(w[3], f.x), f.y),
-	}
+	var w := _sample(xz, true)
+	return {"height": _s_height, "normal": Vector3(-_s_slope.x, 1.0, -_s_slope.y).normalized(), "weights": w}
 
 
 ## Ground height (m) at world [param xz], see [method sample].
 func sample_height(xz: Vector2) -> float:
-	return sample(xz)["height"]
+	_sample(xz, false)
+	return _s_height
 
 
 ## Field-layer weights (r = layer 0 ...) at world [param xz], see [method sample].
 func sample_weights(xz: Vector2) -> Color:
-	return sample(xz)["weights"]
+	return _sample(xz, false)
+
+
+## Writes texel ([param x], [param y]) of [member data] as [method encode] makes it, keeping the
+## sampling cache in step (an in-place edit of [member data] otherwise needs [method data_changed]).
+func write(x: int, y: int, height: float, layer: int) -> void:
+	var c := encode(height, layer)
+	data.set_pixel(x, y, c)
+	if _texels_of == data and not _texels.is_empty():
+		var s := data.get_pixel(x, y) # as stored (half floats)
+		var i := (y * data.get_width() + x) * 4
+		_texels[i] = s.r
+		_texels[i + 1] = s.g
+		_texels[i + 2] = s.b
+		_texels[i + 3] = s.a
+
+
+## Drops the sampling cache after [member data] was changed in place (not needed after
+## [method write] or assigning a new image).
+func data_changed() -> void:
+	_texels = PackedFloat32Array()
+	_texels_of = null
+
+
+# The sampling cache: data as 32-bit floats (RGBA a texel), decoded in bulk by the engine once
+# instead of 16 get_pixel calls a sample (16 bytes a texel while queries run); and the last
+# sample's results.
+var _texels := PackedFloat32Array()
+var _texels_of: Image
+var _s_height := 0.0
+var _s_slope := Vector2.ZERO
+var _sh := PackedFloat64Array()
+var _sc := PackedInt32Array() # layer code + 16 where covered
+
+
+func _ensure_texels() -> void:
+	if _texels_of == data and not _texels.is_empty():
+		return
+	var img := data.duplicate() as Image
+	img.convert(Image.FORMAT_RGBAF) # half -> float is exact (8 bits would truncate the codes)
+	_texels = img.get_data().to_float32_array()
+	_texels_of = data
+	if _sh.size() != 16:
+		_sh.resize(16)
+		_sc.resize(16)
+
+
+## The weights at [param xz]; the height (and with [param slope] the gradient) into _s_height /
+## _s_slope. The shaders' decode (gads_ground.gdshaderinc), from the float cache, in locals (GDScript
+## member and call overheads dominate here: gameplay samples this thousands of times a frame).
+func _sample(xz: Vector2, slope: bool) -> Color:
+	_ensure_texels()
+	var tx := _texels
+	var sx := data.get_width()
+	var sy := data.get_height()
+	var t := (xz - origin) / texel_size - Vector2(0.5, 0.5)
+	var i0x := floori(t.x)
+	var i0y := floori(t.y)
+	var f := t - Vector2(i0x, i0y)
+	var hmin := height_min
+	var hrange := height_range
+	var sh := _sh
+	var sc := _sc
+	var covered_sum := 0.0
+	var covered_count := 0
+	var k := 0
+	for dy in 4:
+		var py := i0y + dy - 1
+		var cy := clampi(py, 0, sy - 1)
+		var row := cy * sx
+		for dx in 4:
+			var px := i0x + dx - 1
+			var cx := clampi(px, 0, sx - 1)
+			var i := (row + cx) * 4
+			var hk := hmin + (roundf(tx[i] * 255.0) * 256.0 + roundf(tx[i + 1] * 255.0)) / 65535.0 * hrange
+			sh[k] = hk
+			if px == cx and py == cy and tx[i + 3] > 0.5:
+				sc[k] = roundi(tx[i + 2] * 8.0) + 16
+				covered_sum += hk
+				covered_count += 1
+			else:
+				sc[k] = roundi(tx[i + 2] * 8.0)
+			k += 1
+	if covered_count > 0 and covered_count < 16:
+		var fill := covered_sum / covered_count
+		for j in 16:
+			if sc[j] < 16:
+				sh[j] = fill
+	var lim := step_limit
+	var w0 := _one_hot(sh, sc, 5, lim)
+	var w1 := _one_hot(sh, sc, 6, lim)
+	var w2 := _one_hot(sh, sc, 9, lim)
+	var w3 := _one_hot(sh, sc, 10, lim)
+	if slope:
+		var inv := 2.0 * texel_size
+		var g0 := Vector2(sh[6] - sh[4], sh[9] - sh[1]) / inv
+		var g1 := Vector2(sh[7] - sh[5], sh[10] - sh[2]) / inv
+		var g2 := Vector2(sh[10] - sh[8], sh[13] - sh[5]) / inv
+		var g3 := Vector2(sh[11] - sh[9], sh[14] - sh[6]) / inv
+		_s_slope = g0.lerp(g1, f.x).lerp(g2.lerp(g3, f.x), f.y)
+	_s_height = lerpf(lerpf(sh[5], sh[6], f.x), lerpf(sh[9], sh[10], f.x), f.y)
+	return w0.lerp(w1, f.x).lerp(w2.lerp(w3, f.x), f.y)
+
+
+## The layer of cell [param c] of the 4 x 4 neighbourhood _sample read ([param sh] heights,
+## [param sc] codes + 16 where covered), one-hot: where it and its four neighbours are covered, none
+## is a step ([param lim]) away and its code is a field layer; else none.
+static func _one_hot(sh: PackedFloat64Array, sc: PackedInt32Array, c: int, lim: float) -> Color:
+	var code := sc[c]
+	var out := Color(0, 0, 0, 0)
+	if code < 17 or code > 20 or sc[c - 1] < 16 or sc[c + 1] < 16 or sc[c - 4] < 16 or sc[c + 4] < 16:
+		return out
+	var h := sh[c]
+	if absf(sh[c - 1] - h) <= lim and absf(sh[c + 1] - h) <= lim and absf(sh[c - 4] - h) <= lim and absf(sh[c + 4] - h) <= lim:
+		out[code - 17] = 1.0
+	return out
 
 
 ## A bake from arrays, e.g. procedural terrain (row-major, [param size].x values per row, row 0
