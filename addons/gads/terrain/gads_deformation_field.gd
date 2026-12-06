@@ -224,7 +224,8 @@ func set_state(state: Dictionary) -> bool:
 		return false
 	# A corrupt or foreign save: the data must be two floats a texel, the cell and time well typed.
 	var data: Variant = state.get("data")
-	if not data is PackedFloat32Array or (data as PackedFloat32Array).size() != resolution * resolution * 2 			or not state.get("cell") is Vector2i or not (state.get("time") is float or state.get("time") is int):
+	if not data is PackedFloat32Array or (data as PackedFloat32Array).size() != resolution * resolution * 2 \
+			or not state.get("cell") is Vector2i or not (state.get("time") is float or state.get("time") is int):
 		return false
 	_data = (data as PackedFloat32Array).duplicate()
 	_cell = state["cell"]
