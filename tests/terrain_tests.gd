@@ -115,6 +115,47 @@ static func layer_material(tile: float, color: Color) -> ShaderMaterial:
 		{"height_m": 0.04, "height_center": 0.0, "texture_size_m": Vector2(tile, tile)}, GADSMaterials.Quality.POM)
 
 
+## Stage 1c: the main layer is slice 0 of the layered material's arrays (the layered variant declares
+## no main maps of its own). Its source textures survive a save and load (as metadata, read through
+## GADSMaterials.get_texture), and a material saved in the old layout (3-slice arrays, main maps as
+## separate textures) is upgraded to the new one.
+func _check_main_layer_slice(mat: ShaderMaterial, grass: ShaderMaterial, rock: ShaderMaterial, snow: ShaderMaterial) -> void:
+	var height_arr := mat.get_shader_parameter("layer_height") as Texture2DArray
+	var grass_h := (grass.get_shader_parameter("height_texture") as Texture2D).get_image()
+	var slice0 := height_arr.get_layer_data(0)
+	check(height_arr.get_layers() == GADSMaterials.LAYERED_LAYERS + 1 and slice0 != null
+		and is_equal_approx(slice0.get_pixel(5, 7).r, grass_h.get_pixel(5, 7).r)
+		and is_equal_approx(height_arr.get_layer_data(1).get_pixel(5, 7).r, (rock.get_shader_parameter("height_texture") as Texture2D).get_image().get_pixel(5, 7).r),
+		"slice 0 of each layer array is the main layer, slice 1 the first extra layer")
+	var path := "user://gads_layered_roundtrip.tres"
+	ResourceSaver.save(mat, path)
+	var back := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as ShaderMaterial
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	var back_h := GADSMaterials.get_texture(back, "height_texture")
+	check(back.get_shader_parameter("height_texture") == null and back_h != null and back_h.get_width() == grass_h.get_width()
+		and (back.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+		and GADSMeshBaker.displacement_of(back).get("texture") == back_h,
+		"a saved layered material keeps its main maps (as layer sources) and its 4-slice arrays")
+	check(not GADSMaterials.upgrade_layered(mat), "a material in the current layout is not upgraded")
+	# The pre-1c layout: arrays of the extra layers only, the main maps as separate parameters.
+	var old := mat.duplicate() as ShaderMaterial
+	old.remove_meta(&"gads_layer_sources")
+	for channel: String in GADSMaterials.LAYER_CHANNELS:
+		var spec: Array = GADSMaterials.LAYER_CHANNELS[channel]
+		var extras := []
+		for m: ShaderMaterial in [rock, snow, null]:
+			extras.append(m.get_shader_parameter(spec[0]) if m != null else null)
+		old.set_shader_parameter("layer_" + channel, GADSMaterials.build_layer_array(extras, spec[1], spec[2]))
+		old.set_shader_parameter(spec[0], grass.get_shader_parameter(spec[0])) # loaded from the old save
+	check(GADSMaterials.upgrade_layered(old), "a layered material in the pre-1c layout is upgraded")
+	var up := old.get_shader_parameter("layer_height") as Texture2DArray
+	check(up.get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+		and is_equal_approx(up.get_layer_data(0).get_pixel(5, 7).r, grass_h.get_pixel(5, 7).r)
+		and is_equal_approx(up.get_layer_data(1).get_pixel(5, 7).r, height_arr.get_layer_data(1).get_pixel(5, 7).r)
+		and GADSMaterials.get_texture(old, "height_texture") == grass.get_shader_parameter("height_texture"),
+		"the upgrade puts the main map in slice 0 and the old slices after it")
+
+
 ## A 64 m terrain over the hills (40 m high), 0.5 m spacing, 32-quad chunks.
 func make_terrain(params := {}) -> GADSTerrain3D:
 	var t := GADSTerrain3D.new()
@@ -945,6 +986,7 @@ func test_layers() -> void:
 	var heights: Array = mat.get_meta(&"gads_layer_heights", [])
 	check(heights.size() >= 2 and heights[0] == rock.get_shader_parameter("height_texture")
 		and heights[1] == snow.get_shader_parameter("height_texture"), "each layer keeps its source height texture")
+	_check_main_layer_slice(mat, grass, rock, snow)
 	check(is_equal_approx(GADSMaterials.get_layer_param(mat, "scale", 0), 0.5) and is_equal_approx(GADSMaterials.get_layer_param(mat, "scale", 1), 2.0),
 		"each layer keeps its texture size (scale relative to the first)")
 	check(GADSMaterials.get_layer_param(mat, "mask_channel", 0) == GADSMaterials.LayerMask.VERTEX_R

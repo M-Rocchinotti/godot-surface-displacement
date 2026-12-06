@@ -166,6 +166,7 @@ func test_variants() -> void:
 					ok = ok and code.contains("#define GADS_LAYERED") == layered
 	check(ok, "every layering x mapping x quality x depth variant exists, parses back and defines what its name says (%d loaded)" % count)
 	check(GADSMaterials.parse(null).is_empty() and not GADSMaterials.is_gads_material(StandardMaterial3D.new()), "other shaders and materials are not taken for GADS variants")
+	_check_sampler_budget()
 	var mat := GADSMaterials.create(GADSMaterials.Mapping.UV, {}, {"height_m": 0.02}, GADSMaterials.Quality.POM, true)
 	GADSMaterials.set_quality(mat, GADSMaterials.Quality.FLAT)
 	var flat_info := GADSMaterials.parse(mat.shader)
@@ -1515,3 +1516,35 @@ func test_sculpt_brush() -> void:
 	GADSSculpt.dab(hill, Vector2(0.5, 0.5), 0.2, GADSSculpt.Mode.RAISE, 0.02)
 	GADSSculpt.dab(hill, Vector2(0.5, 0.5), 0.2, GADSSculpt.Mode.FLATTEN, 1.0, 0.005)
 	check(absf(hill.get_pixel(32, 32).r - 0.005) < 1e-4, "flatten levels to a height (%.4f)" % hill.get_pixel(32, 32).r)
+
+
+## WebGL2 guarantees 16 fragment texture units, and the Compatibility renderer's own fragment
+## samplers (sky radiance, directional shadow, reflection probes, area-light LUTs) share them.
+## Stage 1c folded the layered material's main maps into its layer arrays (slice 0), so a layered
+## variant declares at most 8 samplers of its own -- the field (browser-verified) declares 7. The
+## UV variants also declare vector_displacement_texture, which only the CPU bake reads: no shader
+## code samples it, so the GLSL linker drops it (checked here on the source).
+func _check_sampler_budget() -> void:
+	var worst := {}
+	var ok := true
+	for layered in [false, true]:
+		for m in GADSMaterials.Mapping.values():
+			for q in GADSMaterials.Quality.values():
+				var shader := GADSMaterials.get_shader(m, q, false, layered)
+				var names: Array[String] = []
+				for u: Dictionary in shader.get_shader_uniform_list(true):
+					if u["type"] == TYPE_OBJECT and u["name"] != "vector_displacement_texture":
+						names.append(u["name"])
+				var key := "layered" if layered else "single"
+				worst[key] = maxi(int(worst.get(key, 0)), names.size())
+				if layered:
+					ok = ok and names.size() <= 8
+					for main in ["albedo_texture", "normal_texture", "orm_texture", "height_texture"]:
+						ok = ok and not names.has(main)
+	print("  own fragment samplers: single-layer variants %d, layered variants %d (limit 8)" % [worst["single"], worst["layered"]])
+	check(ok, "every layered variant declares at most 8 samplers of its own and none for the main maps (%d)" % worst["layered"])
+	var mentions := 0
+	for path in ["res://addons/gads/render/shaders/gads_core.gdshaderinc", "res://addons/gads/render/shaders/gads_surface.gdshaderinc"]:
+		mentions += FileAccess.get_file_as_string(path).count("vector_displacement_texture")
+	check(mentions == 1, "vector_displacement_texture is declared once and never sampled by the shaders (bake only)")
+

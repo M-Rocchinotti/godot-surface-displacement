@@ -321,6 +321,22 @@ func test_layered() -> void:
 	check(top.b > 4.0 * top.r and side.r > 4.0 * side.b, "a slope-banded layer covers the box's top and leaves its sides")
 	# The quad faces up, so layer 1 (tops) covers it; layer 2 covers that where green is painted.
 	check(painted.g > 4.0 * painted.b and unpainted.b > 4.0 * unpainted.g, "a vertex-colour layer lies where the colour is")
+	# The main layer is slice 0 of the layer arrays (Stage 1c: the layered variant declares no main
+	# maps of its own). With no extra layer active it must draw like the plain variant on the same
+	# imported textures: sRGB albedo, linear normal / ORM / height, the importer's mips.
+	var plain := GADSMaterials.from_texture_set("res://demo/textures/rocks_ground_05", GADSMaterials.Mapping.UV,
+			{"height_m": 0.04, "uv_scale": Vector2(2, 2)}, GADSMaterials.Quality.POM_SELF_SHADOW)
+	var layered := GADSMaterials.combine_layers([plain])
+	var sources: Dictionary = layered.get_meta(&"gads_layer_sources", {})
+	check((layered.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+			and (sources["height"] as Array)[0] == plain.get_shader_parameter("height_texture")
+			and (sources["albedo"] as Array)[0] == plain.get_shader_parameter("albedo_texture"),
+			"a layered material carries the main layer as slice 0 of each array (%d slices)" % (GADSMaterials.LAYERED_LAYERS + 1))
+	var plain_img := await _render_lit_plane(plain, false)
+	var layered_img := await _render_lit_plane(layered, false)
+	var d_main := _mean_difference(plain_img, layered_img)
+	print("  main layer from slice 0 vs the plain variant: mean difference %.5f" % d_main)
+	check(d_main < 0.003, "the main layer drawn from slice 0 of the arrays looks like the plain variant (mean difference %.5f)" % d_main)
 
 
 ## Runtime deformation on parallax ground: a 3 cm mark on a flat world-planar ground (the relief
