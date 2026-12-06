@@ -54,6 +54,12 @@ var _collision_faces := PackedVector3Array()
 var _ok := false
 var _started_ms := 0
 var _cancelled := false
+# start(): the tessellators' inputs, fed to them on the worker thread (see _make_tessellator):
+# copying the height maps into the native tessellator and building their pyramids took tens of
+# milliseconds on the main thread per runtime refresh.
+var _defer := false
+var _ops: Array = []
+var _collision_ops: Array = []
 
 
 ## Bake with the GDScript tessellator even where the native library is loaded (tests).
@@ -297,7 +303,10 @@ func setup(source: Mesh, materials: Array[Material], xform: Transform3D, setting
 ## Starts the bake on a worker thread; poll is_done() / get_progress() and call finish() once it is
 ## done. Returns false (see error) when the inputs cannot be baked.
 func start() -> bool:
-	if not _prepare():
+	_defer = true
+	var ok := _prepare()
+	_defer = false
+	if not ok:
 		return false
 	_task = WorkerThreadPool.add_task(_work, false, "GADS mesh bake")
 	return true
@@ -394,7 +403,9 @@ func _prepare() -> bool:
 		return false
 	_started_ms = Time.get_ticks_msec()
 	var max_error: float = _settings.get("max_error", 0.0005)
-	_tess = _make_tessellator(_settings)
+	_ops = []
+	_collision_ops = []
+	_tess = _make_tessellator(_settings, _ops)
 	if _tess == null:
 		return false
 	if int(_settings.get("collision", Collision.NONE)) != Collision.NONE:
@@ -402,15 +413,24 @@ func _prepare() -> bool:
 		cs["max_error"] = max_error * float(_settings.get("collision_error_scale", 4.0))
 		cs["max_triangles"] = int(_settings.get("collision_max_triangles", 20000))
 		cs["geometry_normals"] = false
-		_collision_tess = _make_tessellator(cs)
+		_collision_tess = _make_tessellator(cs, _collision_ops)
 		if _collision_tess == null:
 			return false
 	stats["error_m"] = max_error
 	return true
 
 
-func _make_tessellator(settings: Dictionary) -> RefCounted:
+## A tessellator for [param settings] with the source's surfaces, maps and settings. While start()
+## prepares (_defer), the calls that feed it are only recorded into [param ops] (the maps' indices as
+## placeholders) and _work makes them on the worker thread; the inputs (mesh arrays, images) are still
+## read here, on the calling thread.
+func _make_tessellator(settings: Dictionary, ops: Array) -> RefCounted:
 	var tess: RefCounted = ClassDB.instantiate(NATIVE_CLASS) as RefCounted if is_native() else GADSTessellatorGD.new()
+	var feed := func(method: StringName, args: Array) -> Variant:
+		if _defer:
+			ops.append([method, args])
+			return {"_gads_op": ops.size() - 1}
+		return tess.callv(method, args)
 	var maps := {}
 	for s in _source.get_surface_count():
 		var d := displacement_of(_materials[s] if s < _materials.size() else null)
@@ -425,13 +445,13 @@ func _make_tessellator(settings: Dictionary) -> RefCounted:
 					if img == null or img.is_empty():
 						error = "cannot read the vector displacement map %s" % vector_tex.resource_path
 						return null
-					maps[key] = tess.call("add_vector_map", img)
-				d["vector_map"] = Array(maps[key])
+					maps[key] = feed.call(&"add_vector_map", [img])
+				d["vector_map"] = maps[key] if _defer else Array(maps[key])
 				if d["texture"] == null:
 					# A vector map alone: a flat height map of its size (texel sizes follow it).
 					var size := Vector2i(vector_tex.get_width(), vector_tex.get_height())
 					if not maps.has(size):
-						maps[size] = tess.call("add_height_map", Image.create_empty(size.x, size.y, false, Image.FORMAT_RF))
+						maps[size] = feed.call(&"add_height_map", [Image.create_empty(size.x, size.y, false, Image.FORMAT_RF)])
 					d["height_map"] = maps[size]
 			for key: String in ["texture", "detail_texture"]:
 				var tex: Texture2D = d[key]
@@ -443,7 +463,7 @@ func _make_tessellator(settings: Dictionary) -> RefCounted:
 					if img == null or img.is_empty():
 						error = "cannot read the height map %s" % tex.resource_path
 						return null
-					maps[tex] = tess.call("add_height_map", img)
+					maps[tex] = feed.call(&"add_height_map", [img])
 				d["height_map" if key == "texture" else "detail_height_map"] = maps[tex]
 			var layers := []
 			for layer: Dictionary in d["layers"]:
@@ -456,26 +476,26 @@ func _make_tessellator(settings: Dictionary) -> RefCounted:
 						if img == null or img.is_empty():
 							error = "cannot read the layer height map %s" % tex.resource_path
 							return null
-						maps[tex] = tess.call("add_height_map", img)
+						maps[tex] = feed.call(&"add_height_map", [img])
 					l["height_map"] = maps[tex]
 				layers.append(l)
 			d["layers"] = layers
-		tess.call("add_surface", _source.surface_get_arrays(s), d)
+		feed.call(&"add_surface", [_source.surface_get_arrays(s), d])
 		var shaped := _source as ArrayMesh
 		if shaped != null and shaped.get_blend_shape_count() > 0:
 			# Shape arrays hold absolute positions in either mode (the mode only changes how weights
 			# combine).
-			tess.call("set_blend_shapes", s, shaped.surface_get_blend_shape_arrays(s), false)
-	tess.call("set_transform", _transform)
+			feed.call(&"set_blend_shapes", [s, shaped.surface_get_blend_shape_arrays(s), false])
+	feed.call(&"set_transform", [_transform])
 	if sculpt_image != null:
-		tess.call("set_offset_map", sculpt_image)
+		feed.call(&"set_offset_map", [sculpt_image.duplicate() if _defer else sculpt_image]) # painted on meanwhile
 	var native_settings := {}
 	for k: String in ["max_error", "min_edge_texels", "max_triangles", "max_level", "lock_borders", "weld_distance",
 			"direction_mode", "direction", "geometry_normals", "hard_angle_deg", "smooth_shape", "filter_heights", "threads",
 			"view_dependent", "view_position", "pixel_error", "focal_px", "min_edge_pixels"]:
 		if settings.has(k):
 			native_settings[k] = settings[k]
-	tess.call("set_settings", native_settings)
+	feed.call(&"set_settings", [native_settings])
 	return tess
 
 
@@ -489,7 +509,41 @@ func _image_of(tex: Texture2D) -> Image:
 
 
 ## Worker thread: both tessellation passes and the LODs. Touches no node.
+## Makes the recorded calls of [param ops] on [param tess] (worker thread), the placeholders of earlier
+## calls' results replaced by them.
+static func _feed(tess: RefCounted, ops: Array) -> void:
+	var results := []
+	for op: Array in ops:
+		var args: Array = op[1]
+		if op[0] == &"add_surface":
+			args = [args[0], _resolve(args[1], results)]
+		var r: Variant = tess.callv(op[0], args)
+		results.append(Array(r) if op[0] == &"add_vector_map" else r)
+
+
+static func _resolve(value: Variant, results: Array) -> Variant:
+	if value is Dictionary:
+		if (value as Dictionary).has("_gads_op"):
+			return results[int(value["_gads_op"])]
+		var out := {}
+		for k: Variant in value:
+			out[k] = _resolve(value[k], results)
+		return out
+	if value is Array:
+		var out := []
+		for v: Variant in value:
+			out.append(_resolve(v, results))
+		return out
+	return value
+
+
 func _work() -> void:
+	if not _ops.is_empty():
+		_feed(_tess, _ops)
+		_ops = []
+	if _collision_tess != null and not _collision_ops.is_empty():
+		_feed(_collision_tess, _collision_ops)
+		_collision_ops = []
 	_ok = _tess.call("run")
 	if not _ok:
 		return
