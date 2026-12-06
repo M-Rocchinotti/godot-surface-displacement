@@ -116,6 +116,9 @@ class VariantPanel extends VBoxContainer:
 				channel = c
 		if channel.is_empty():
 			return
+		# A pre-1.1 layered material first (not part of the undo): the "before" state must already be
+		# in the current layout, so undo never puts empty sources over its old 3-slice arrays.
+		GADSMaterials.upgrade_layered(target)
 		var before := _map_state(channel, param)
 		GADSMaterials.set_texture(target, param, texture)
 		var after := _map_state(channel, param)

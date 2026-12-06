@@ -638,6 +638,27 @@ func _run() -> void:
 	l_history.redo()
 	_check(slots == 4 and set_ok and undo_ok and GADSMaterials.get_texture(layered_mat, "albedo_texture") == red and slice0.call().is_equal_approx(Color.RED),
 		"a layered material's inspector has main-map slots that set slice 0 of its arrays, undoable")
+	# A layered material saved before v1.1 (3-slice arrays, main maps as parameters) is upgraded before
+	# the slot's change is recorded, so undo keeps the upgraded layout and its main height map.
+	var old_h_img := Image.create(16, 16, false, Image.FORMAT_RF)
+	old_h_img.fill(Color(0.5, 0, 0))
+	var old_height := ImageTexture.create_from_image(old_h_img)
+	var old_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"height": old_height}, {"height_center": 0.0}, [])
+	old_mat.remove_meta(&"gads_layer_sources")
+	for channel: String in GADSMaterials.LAYER_CHANNELS:
+		var spec: Array = GADSMaterials.LAYER_CHANNELS[channel]
+		old_mat.set_shader_parameter("layer_" + channel, GADSMaterials.build_layer_array([null, null, null], spec[1], spec[2]))
+	old_mat.set_shader_parameter("height_texture", old_height)
+	var was_old := GADSMaterials.needs_layer_upgrade(old_mat)
+	lpanel.target = old_mat
+	lpanel.set_main_map("albedo_texture", red)
+	var o_history: UndoRedo = manager.get_history_undo_redo(manager.get_object_history_id(old_mat))
+	o_history.undo()
+	var undone_albedo := old_mat.get_shader_parameter("layer_albedo") as Texture2DArray
+	_check(was_old and undone_albedo != null and undone_albedo.get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+		and not (old_mat.get_meta(&"gads_layer_sources", {}) as Dictionary).is_empty()
+		and GADSMaterials.get_texture(old_mat, "height_texture") != null and GADSMaterials.get_texture(old_mat, "albedo_texture") == null,
+		"a pre-1.1 layered material is upgraded before a main-map change, so undo keeps its main maps")
 	lpanel.queue_free()
 
 	# 18. Bake Selected VoxelGI (GADS Colours): the data saved next to the scene, undoable.
