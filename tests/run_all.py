@@ -24,7 +24,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNNER = ROOT / "tools" / "godot.py"
-BLENDER = os.environ.get("BLENDER_BIN", "E:/tools/blender-4.5.9-windows-x64/blender.exe")
+
+
+def find_blender() -> str | None:
+    """The Blender executable for the offline bake check: the BLENDER_BIN environment variable, else
+    the path in tools/.blender_path (one line; git-ignored, for a machine-local setup), else
+    `blender` on PATH. None if there is none (the check is then reported as SKIP)."""
+    candidates = [os.environ.get("BLENDER_BIN", "").strip()]
+    local = ROOT / "tools" / ".blender_path"
+    if local.is_file():
+        candidates.append(local.read_text(encoding="utf-8").strip())
+    candidates.append(shutil.which("blender") or "")
+    for c in candidates:
+        if c and (Path(c).is_file() or shutil.which(c)):
+            return c
+    return None
+
 
 from log_scan import problems_in  # noqa: E402  (tests/ is on sys.path when run directly)
 
@@ -46,6 +61,13 @@ SUITES = [
 ]
 
 
+# Errors a suite provokes on purpose (regexes), allowed in its log. The terrain tests check that a
+# sparse terrain refuses edits, which reports an error per refused call.
+EXPECTED = {
+    "terrain tests": [r"refused on a sparse \(region-file streamed\) terrain"],
+}
+
+
 def run_suite(name: str, args: list[str], summary: str | None) -> tuple[bool, str]:
     log_name = "test_" + re.sub(r"\W+", "_", name)
     proc = subprocess.run(
@@ -53,7 +75,7 @@ def run_suite(name: str, args: list[str], summary: str | None) -> tuple[bool, st
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     out = proc.stdout + proc.stderr
-    problems = problems_in(out)
+    problems = problems_in(out, EXPECTED.get(name))
     detail = ""
     if summary:
         m = re.search(summary, out)
@@ -96,8 +118,12 @@ def main() -> int:
         ("standalone addon (shipped archive)", ["tests/run_standalone_check.py"]),
         ("editor plugin tools + undo/redo", ["tests/run_editor_check.py"]),
     ]
-    if shutil.which(BLENDER) or Path(BLENDER).exists():
-        checks.append(("offline Blender bake", ["tests/test_blender_bake.py", "--blender", BLENDER]))
+    blender = find_blender()
+    if blender:
+        checks.append(("offline Blender bake", ["tests/test_blender_bake.py", "--blender", blender]))
+    else:
+        print("SKIP  offline Blender bake  (no Blender: set BLENDER_BIN, write its path into "
+              "tools/.blender_path, or put `blender` on PATH)", flush=True)
     if "--bench" in sys.argv:
         checks.append(("benchmark (idle GPU)", ["tools/run_benchmark.py"]))
     if "--mutations" in sys.argv:
