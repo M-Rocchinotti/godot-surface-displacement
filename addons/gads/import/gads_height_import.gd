@@ -85,6 +85,9 @@ static func extract_channel(image: Image, channel: int) -> Image:
 ## Decodes a non-interlaced 16-bit PNG (grey, grey and alpha, RGB or RGBA) into [param channel]
 ## as FORMAT_RF 0..1 (65 535 is 1). Returns null when it is not one (the engine loads the rest).
 static func decode_png16(bytes: PackedByteArray, channel := Channel.RED) -> Image:
+	var fast := _decode_png16_engine(bytes, channel)
+	if fast != null:
+		return fast
 	var pos := 8
 	var width := 0
 	var height := 0
@@ -176,6 +179,100 @@ static func decode_png16(bytes: PackedByteArray, channel := Channel.RED) -> Imag
 				o += 1
 		prev = cur
 	return Image.create_from_data(width, height, false, Image.FORMAT_RF, out.to_byte_array())
+
+
+## A 16-bit grey (or grey and alpha) PNG decoded by the engine's PNG loader (inflate and row filters
+## in C), told it is the 8-bit grey-and-alpha (RGBA) PNG with the very same bytes: a row of W 16-bit
+## grey samples is the row of W 8-bit grey+alpha pixels, and both filter with 2 (4) bytes a pixel.
+## The loader then hands back each sample's high and low byte untouched (no gamma: the colour chunks
+## are left out), which one pass joins into floats. Null when the PNG is not one of those (RGB(A)
+## 16-bit has no 8-bit twin) or the loader refuses it; [method decode_png16] then decodes it itself.
+static func _decode_png16_engine(bytes: PackedByteArray, channel: int) -> Image:
+	var pos := 8
+	var width := 0
+	var height := 0
+	var colour_type := -1
+	var out := PackedByteArray(_PNG_SIGNATURE)
+	while pos + 8 <= bytes.size():
+		var length := _u32(bytes, pos)
+		var type := bytes.slice(pos + 4, pos + 8).get_string_from_ascii()
+		if type == "IHDR":
+			width = _u32(bytes, pos + 8)
+			height = _u32(bytes, pos + 12)
+			colour_type = bytes[pos + 17]
+			if bytes[pos + 16] != 16 or bytes[pos + 20] != 0 or not colour_type in [0, 4]:
+				return null
+			var ihdr := bytes.slice(pos + 4, pos + 8 + length) # type + data
+			ihdr[8 + 4] = 8 # bit depth
+			ihdr[9 + 4] = 4 if colour_type == 0 else 6 # grey + alpha / RGBA
+			out.append_array(bytes.slice(pos, pos + 4))
+			out.append_array(ihdr)
+			var crc := _crc32(ihdr)
+			out.append_array(PackedByteArray([(crc >> 24) & 255, (crc >> 16) & 255, (crc >> 8) & 255, crc & 255]))
+		elif type == "IDAT":
+			out.append_array(bytes.slice(pos, pos + 12 + length)) # its CRC is unchanged
+		elif type == "IEND":
+			break
+		pos += 12 + length
+	if width <= 0 or height <= 0:
+		return null
+	out.append_array(PackedByteArray([0, 0, 0, 0, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82])) # IEND
+	var img := Image.new()
+	if img.load_png_from_buffer(out) != OK or img.get_width() != width or img.get_height() != height \
+			or img.get_format() != (Image.FORMAT_LA8 if colour_type == 0 else Image.FORMAT_RGBA8):
+		return null
+	var data := img.get_data()
+	img = null
+	var samples := width * height
+	var result := PackedFloat32Array()
+	result.resize(samples)
+	if channel == Channel.ALPHA and colour_type == 0:
+		result.fill(1.0)
+		return Image.create_from_data(width, height, false, Image.FORMAT_RF, result.to_byte_array())
+	if colour_type == 0:
+		# Two big-endian samples an int: bytes hi0 lo0 hi1 lo1, read little-endian.
+		if data.size() % 4 != 0:
+			data.append_array(PackedByteArray([0, 0]))
+		var words := data.to_int32_array()
+		data = PackedByteArray()
+		var o := 0
+		for x in words:
+			result[o] = (((x & 255) << 8) | ((x >> 8) & 255)) / 65535.0
+			if o + 1 < samples:
+				result[o + 1] = (((x >> 8) & 0xFF00) | ((x >> 24) & 255)) / 65535.0
+			o += 2
+	else:
+		# One pixel an int: grey hi lo, alpha hi lo.
+		var words := data.to_int32_array()
+		data = PackedByteArray()
+		var o := 0
+		if channel == Channel.ALPHA:
+			for x in words:
+				result[o] = (((x >> 8) & 0xFF00) | ((x >> 24) & 255)) / 65535.0
+				o += 1
+		else:
+			for x in words:
+				result[o] = (((x & 255) << 8) | ((x >> 8) & 255)) / 65535.0
+				o += 1
+	return Image.create_from_data(width, height, false, Image.FORMAT_RF, result.to_byte_array())
+
+
+static var _crc_table := PackedInt64Array()
+
+
+## The CRC-32 PNG chunks carry (ISO 3309), of [param data].
+static func _crc32(data: PackedByteArray) -> int:
+	if _crc_table.is_empty():
+		_crc_table.resize(256)
+		for n in 256:
+			var c := n
+			for b in 8:
+				c = (0xEDB88320 ^ (c >> 1)) if (c & 1) != 0 else (c >> 1)
+			_crc_table[n] = c
+	var crc := 0xFFFFFFFF
+	for byte in data:
+		crc = _crc_table[(crc ^ byte) & 255] ^ (crc >> 8)
+	return crc ^ 0xFFFFFFFF
 
 
 ## Raw 16-bit unsigned samples ([param bytes]) as a FORMAT_RF image 0..1, [param width] wide (0:
