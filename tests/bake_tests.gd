@@ -2065,6 +2065,20 @@ func test_stream() -> void:
 	cam.global_position = Vector3(0, 2, 40)
 	node.update_stream()
 	check(not node.is_bake_loaded() and events.size() == 3, "40 m away it goes again")
+	# Split screen: a GADSManager extra camera near the mesh keeps it loaded with the main one far.
+	var gads := GADSManager.new()
+	s.add_child(gads)
+	var other := Camera3D.new()
+	s.add_child(other)
+	other.global_position = Vector3(0, 2, 7)
+	gads.add_camera(other, false)
+	node.update_stream(true)
+	check(node.is_bake_loaded(), "an extra camera 7 m away loads it while the main camera is 40 m away")
+	gads.remove_camera(other)
+	node.update_stream()
+	check(not node.is_bake_loaded() and events.size() == 5, "removing that camera lets it go again")
+	gads.queue_free()
+	other.queue_free()
 	cam.global_position = Vector3(0, 2, 6)
 	var waited := 0
 	while not node.is_bake_loaded() and waited < 300:

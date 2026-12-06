@@ -28,6 +28,7 @@ func _run() -> void:
 	await _test("persists_regions_to_files", test_region_persistence)
 	await _test("region_data_streams_by_distance", test_region_residency)
 	await _test("collision_streams_by_distance", test_collision_streaming)
+	await _test("streams_around_every_camera", test_streaming_cameras)
 	await _test("imports_heightmaps_as_regions", test_import_regions)
 	await _test("chunk_lods_and_skirts", test_lods)
 	await _test("layers_by_rules_and_splat_map", test_layers)
@@ -673,6 +674,96 @@ func test_collision_streaming() -> void:
 	print("  after flying to the +X / +Z corner: %d shapes (%s)" % [far_shapes.size(), far_shapes])
 	check(far_shapes.has(far_corner) and not far_shapes.has(near_corner) and far_shapes.size() <= 16,
 		"collision followed the camera (built far, freed near)")
+	holder.queue_free()
+	src.queue_free()
+	await process_frame
+	_clear_dir(dir)
+
+
+## Split screen: a region-file-backed streaming terrain with a GADSManager extra camera at the far
+## corner keeps the regions, chunks and collision near BOTH cameras, gives the extra camera's view
+## of the detail field its own ground window, and lets that corner go once the camera is removed.
+func test_streaming_cameras() -> void:
+	var grass := layer_material(2.0, Color(0.2, 0.6, 0.2))
+	var dir := "user://gads_camera_stream"
+	_clear_dir(dir)
+	var nx := 257 # 128 m at 0.5 m: 8 x 8 chunks of 16 m, a 4 x 4 grid of 32 m regions
+	var src := GADSTerrain3D.new()
+	src.name = "CameraStreamSrc"
+	src.heightmap = ImageTexture.create_from_image(_ramp_height(nx))
+	src.size = Vector2(128, 128)
+	src.height_scale = 20.0
+	src.vertex_spacing = 0.5
+	src.chunk_quads = 32
+	src.detail_field = false
+	src.layers = [grass] as Array[ShaderMaterial]
+	src.region_size = 32.0
+	root.add_child(src)
+	check(src.save_regions(dir) == OK, "the source saved its region files")
+	var holder := Node3D.new()
+	root.add_child(holder)
+	var cam := Camera3D.new()
+	holder.add_child(cam)
+	cam.position = Vector3(-56, 20, -56)
+	var other := Camera3D.new()
+	holder.add_child(other)
+	other.position = Vector3(56, 20, 56)
+	var gads := GADSManager.new()
+	holder.add_child(gads)
+	var t := GADSTerrain3D.new()
+	t.name = "CameraStream"
+	t.height_scale = 20.0
+	t.vertex_spacing = 0.5
+	t.chunk_quads = 32
+	t.stream_radius = 20.0
+	t.collision = true
+	t.detail_field = true
+	t.layers = [grass] as Array[ShaderMaterial]
+	holder.add_child(t)
+	t.stream_camera = t.get_path_to(cam)
+	check(t.load_regions(dir), "the streaming terrain loaded the region files")
+	await _settle(t)
+	var one_camera: Array = t.get_resident_regions()
+	check(not one_camera.has(Vector2i(3, 3)) and t.get_detail_field().get_view_cameras().is_empty(),
+		"with one camera the far corner is not resident and the field has no extra views")
+	gads.add_camera(other)
+	await _settle_slow(t)
+	var resident: Array = t.get_resident_regions()
+	print("  resident with a camera at each corner: %s" % [resident])
+	check(resident.has(Vector2i(0, 0)) and resident.has(Vector2i(3, 3)), "regions near both cameras are resident")
+	var built := _chunk_keys(t)
+	var expected := _chunks_within(t, Vector2(-56, -56), 20.0)
+	for k in _chunks_within(t, Vector2(56, 56), 20.0):
+		if not expected.has(k):
+			expected.append(k)
+	expected.sort()
+	check(built == expected, "exactly the chunks within the radius of either camera are built (%d)" % built.size())
+	check(t._shapes.has(Vector2i(0, 0)) and t._shapes.has(Vector2i(7, 7)), "with collision near both cameras")
+	var field := t.get_detail_field()
+	var main_bake := field.ground_bake
+	var view_bake := field.get_view_ground(other)
+	check(field.get_view_cameras() == ([other] as Array[Camera3D]), "the detail field has a view for the extra camera")
+	check(main_bake != null and main_bake.get_rect().has_point(Vector2(-56, -56)) and not main_bake.get_rect().has_point(Vector2(56, 56)),
+		"the field's own ground window stays around the main camera")
+	check(view_bake != null and view_bake.get_rect().has_point(Vector2(56, 56)), "the extra camera's view has its own ground window around it (%s)"
+		% (view_bake.get_rect() if view_bake != null else "none"))
+	if view_bake != null:
+		var hv: float = view_bake.sample(Vector2(56.25, 55.75))["height"]
+		var ht := t.get_height(Vector3(56.25, 0, 55.75))
+		check(absf(hv - ht) < 0.01, "built from the resident region tiles: its ground is the terrain's there (%.4f vs %.4f m)" % [hv, ht])
+	var vm := field.get_view_material(other)
+	check(vm != null and vm.get_shader_parameter("ground_data") != field.get_material().get_shader_parameter("ground_data"),
+		"and its material samples that window")
+	var p := Vector3(55.3, 0, 54.1)
+	await physics_frame
+	await physics_frame
+	var hit := t.get_world_3d().direct_space_state.intersect_ray(PhysicsRayQueryParameters3D.create(p + Vector3(0, 50, 0), p - Vector3(0, 50, 0)))
+	check(not hit.is_empty() and absf((hit["position"] as Vector3).y - t.get_height(p)) < 0.005, "rays hit the ground near the extra camera")
+	gads.remove_camera(other)
+	await _settle_slow(t)
+	var after: Array = t.get_resident_regions()
+	check(not after.has(Vector2i(3, 3)) and not _chunk_keys(t).has(Vector2i(7, 7)) and field.get_view_cameras().is_empty(),
+		"removing the camera lets its corner go and removes its view (%s)" % [after])
 	holder.queue_free()
 	src.queue_free()
 	await process_frame
@@ -1501,6 +1592,21 @@ func test_streaming() -> void:
 	check(bake != null and bake.get_rect().has_point(Vector2(24, 24)), "and the ground window followed")
 	holder.queue_free()
 	await process_frame
+
+
+## As [method _settle], bounded by time (20 s) rather than frames: sparse ground windows built in
+## GDScript take seconds while the frames of an empty scene fly by.
+func _settle_slow(t: GADSTerrain3D) -> void:
+	var stable := 0
+	var last := -1
+	var start := Time.get_ticks_msec()
+	while Time.get_ticks_msec() - start < 20000:
+		await process_frame
+		var n := t.get_chunks().size()
+		stable = stable + 1 if n == last and not t.is_streaming_busy() else 0
+		last = n
+		if stable >= 5:
+			return
 
 
 func _settle(t: GADSTerrain3D) -> void:
