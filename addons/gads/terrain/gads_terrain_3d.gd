@@ -3092,8 +3092,9 @@ func _invalidate_windows() -> void:
 ## [method GADSDisplacementField3D.set_view_ground].
 func _update_view_windows() -> void:
 	var cams := {}
-	for cam in _field.get_view_cameras():
-		cams[cam.get_instance_id()] = cam
+	for cam in _field.get_view_cameras(): # valid cameras only (a freed one's window goes below)
+		if is_instance_valid(cam):
+			cams[cam.get_instance_id()] = cam
 	for id: int in _view_windows.keys():
 		if not cams.has(id):
 			var gone: Dictionary = _view_windows[id]
@@ -3243,6 +3244,7 @@ func _build_field() -> void:
 	for i in mini(layers.size(), MAX_LAYERS):
 		field_layers.append(layers[i])
 	_field.layers = field_layers
+	_field.view_ground_streamed = is_streaming() # the extra cameras' views get windows of their own
 	_ground_offset_cache = global_position
 	if is_streaming():
 		# The ground data comes in a window around the camera; until the first one the field would

@@ -134,6 +134,10 @@ var _views := {}
 ## camera instance id -> {"bake", "texture", "lift", "serial"}: a view's own ground (see [method set_view_ground]).
 var _view_grounds := {}
 var _view_ground_serial := 0
+## Whether the views' ground comes from [method set_view_ground] (a streaming GADSTerrain3D sets it):
+## a view stays hidden until its own ground arrives instead of drawing the field's (the main
+## camera's) ground window around a camera far from it.
+var view_ground_streamed := false
 
 
 func _enter_tree() -> void:
@@ -490,8 +494,18 @@ func get_mesh_instance() -> MeshInstance3D:
 	return _mesh_instance
 
 
+## The field's own material. Parameters set on it directly reach the main camera's grid only: the
+## extra cameras' views and the pebbles copy it when [method get_parameters_version] grows, so set
+## them with [method set_material_parameter].
 func get_material() -> ShaderMaterial:
 	return _material
+
+
+## Sets [param param] on the field's material, so the extra cameras' views and the pebbles take it
+## too (a parameter the field computes itself, e.g. the layers' or the ground's, is set again by the
+## field when those change).
+func set_material_parameter(param: String, value: Variant) -> void:
+	_set_param(param, value)
 
 
 ## Grows whenever the field changes a ground, layer or grid parameter of its material (not the
@@ -579,36 +593,38 @@ func has_views() -> bool:
 	return not _views.is_empty()
 
 
-## The cameras that have a view of their own now.
+## The cameras that have a view of their own now. A camera freed without
+## [method GADSManager.remove_camera] is left out (its view goes on the field's next frame).
 func get_view_cameras() -> Array[Camera3D]:
 	var out: Array[Camera3D] = []
 	for v: Dictionary in _views.values():
-		out.append(v["camera"])
+		if is_instance_valid(v["camera"]):
+			out.append(v["camera"])
 	return out
 
 
 ## The mesh instance drawing [param cam]'s view (null: none).
 func get_view_mesh_instance(cam: Camera3D) -> MeshInstance3D:
-	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	var v: Dictionary = _views.get(cam.get_instance_id() if is_instance_valid(cam) else 0, {})
 	return v.get("mesh")
 
 
 ## The material of [param cam]'s view: the field's own parameters, with the view's grid and ground.
 func get_view_material(cam: Camera3D) -> ShaderMaterial:
-	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	var v: Dictionary = _views.get(cam.get_instance_id() if is_instance_valid(cam) else 0, {})
 	return v.get("material")
 
 
 ## Grows when the parameters of [param cam]'s view material change (as [method
 ## get_parameters_version] for the field's own); -1 without a view.
 func get_view_parameters_version(cam: Camera3D) -> int:
-	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	var v: Dictionary = _views.get(cam.get_instance_id() if is_instance_valid(cam) else 0, {})
 	return v.get("version", -1)
 
 
 ## The rings of [param cam]'s view (0: none).
 func get_view_levels(cam: Camera3D) -> int:
-	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	var v: Dictionary = _views.get(cam.get_instance_id() if is_instance_valid(cam) else 0, {})
 	return v.get("levels", 0)
 
 
@@ -621,7 +637,7 @@ func get_main_layer() -> int:
 ## and [param lift_m] (negative: the field's [member lift]). GADSTerrain3D streams a ground window
 ## around each extra camera this way.
 func set_view_ground(cam: Camera3D, bake: GADSGroundBake, lift_m := -1.0) -> void:
-	if cam == null:
+	if not is_instance_valid(cam):
 		return
 	var id := cam.get_instance_id()
 	if bake == null:
@@ -634,7 +650,7 @@ func set_view_ground(cam: Camera3D, bake: GADSGroundBake, lift_m := -1.0) -> voi
 
 ## The ground [method set_view_ground] gave [param cam]'s view (null: none).
 func get_view_ground(cam: Camera3D) -> GADSGroundBake:
-	var g: Dictionary = _view_grounds.get(cam.get_instance_id() if cam != null else 0, {})
+	var g: Dictionary = _view_grounds.get(cam.get_instance_id() if is_instance_valid(cam) else 0, {})
 	return g.get("bake")
 
 
@@ -682,11 +698,16 @@ func _update_view(v: Dictionary, cfg: Dictionary) -> void:
 	var layer: int = cfg.get("layer", 1)
 	if mi.layers != layer:
 		mi.layers = layer
-	mi.visible = _mesh_instance.visible
+	# Copies cast shadows as the field does: Godot culls shadow casters by the rendering camera's
+	# cull mask (directional and positional lights alike, measured in field_tests'
+	# shadows_follow_the_camera_cull_mask), so a view's shadows fall only in its own camera's image.
 	mi.cast_shadow = _mesh_instance.cast_shadow
 	if mat.shader != _material.shader:
 		mat.shader = _material.shader
 	var ground: Dictionary = _view_grounds.get((v["camera"] as Camera3D).get_instance_id(), {})
+	# A streamed ground: hidden until the view's own window is bound (its material starts with the
+	# main camera's window, which does not cover this camera).
+	mi.visible = _mesh_instance.visible and (not view_ground_streamed or ground.get("bake") != null)
 	if v["synced"] != _params_version or v["ground_serial"] != ground.get("serial", 0):
 		_sync_view(v, ground)
 	var p := (v["camera"] as Camera3D).global_position

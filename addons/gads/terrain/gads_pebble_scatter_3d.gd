@@ -169,7 +169,7 @@ func _place(particles: GPUParticles3D, process: ShaderMaterial, p: Vector3) -> v
 ## The cell window of [param cam]'s view (its first cell), or the main window's with null.
 func get_window_cell(cam: Camera3D = null) -> Vector2:
 	var process := _process_material
-	if cam != null:
+	if is_instance_valid(cam):
 		var v: Dictionary = _views.get(cam.get_instance_id(), {})
 		process = v.get("process")
 	return process.get_shader_parameter("window_cell") if process != null else Vector2.INF
@@ -177,7 +177,7 @@ func get_window_cell(cam: Camera3D = null) -> Vector2:
 
 ## The particles of [param cam]'s view (null: none).
 func get_view_particles(cam: Camera3D) -> GPUParticles3D:
-	var v: Dictionary = _views.get(cam.get_instance_id() if cam != null else 0, {})
+	var v: Dictionary = _views.get(cam.get_instance_id() if is_instance_valid(cam) else 0, {})
 	return v.get("particles")
 
 
@@ -204,9 +204,11 @@ func _update_views(field: GADSDisplacementField3D) -> void:
 		var v: Dictionary = _views[id]
 		var particles: GPUParticles3D = v["particles"]
 		var process: ShaderMaterial = v["process"]
-		var layer := field.get_view_mesh_instance(cam).layers
-		if particles.layers != layer:
-			particles.layers = layer
+		var view_mesh := field.get_view_mesh_instance(cam)
+		if particles.layers != view_mesh.layers:
+			particles.layers = view_mesh.layers
+		# Hidden with the view (e.g. until its streamed ground is there).
+		particles.visible = view_mesh.visible
 		var version := field.get_view_parameters_version(cam)
 		if version != v["version"]:
 			v["version"] = version
