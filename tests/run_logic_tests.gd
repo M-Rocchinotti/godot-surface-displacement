@@ -42,6 +42,7 @@ func _run() -> void:
 	test_erosion()
 	test_silhouette_variants()
 	await test_scatter_parameter_sync()
+	await test_stream_cameras_per_manager()
 	print("\nlogic tests: %d passed, %d failed" % [_passed, _failed])
 	quit(1 if _failed > 0 else 0)
 
@@ -1548,3 +1549,31 @@ func _check_sampler_budget() -> void:
 		mentions += FileAccess.get_file_as_string(path).count("vector_displacement_texture")
 	check(mentions == 1, "vector_displacement_texture is declared once and never sampled by the shaders (bake only)")
 
+
+## Two GADSManagers with cameras of their own: one leaving the tree keeps the other's stream
+## cameras, and coming back (re-parented) registers its own again.
+func test_stream_cameras_per_manager() -> void:
+	var holder := Node.new()
+	root.add_child(holder)
+	var c1 := Camera3D.new()
+	var c2 := Camera3D.new()
+	holder.add_child(c1)
+	holder.add_child(c2)
+	var m1 := GADSManager.new()
+	var m2 := GADSManager.new()
+	holder.add_child(m1)
+	holder.add_child(m2)
+	await process_frame
+	m1.add_camera(c1, false)
+	m2.add_camera(c2, false)
+	var both := GADSManager.get_stream_cameras()
+	holder.remove_child(m2)
+	var after_exit := GADSManager.get_stream_cameras()
+	holder.add_child(m2)
+	await process_frame # the re-entry applies its cameras deferred
+	var after_enter := GADSManager.get_stream_cameras()
+	check(both.has(c1) and both.has(c2) and after_exit == ([c1] as Array[Camera3D]) and after_enter.has(c1) and after_enter.has(c2),
+		"stream cameras are kept per manager: one leaving keeps the other's, re-entering restores its own")
+	holder.queue_free()
+	await process_frame
+	check(GADSManager.get_stream_cameras().is_empty(), "with the managers gone there are none")
