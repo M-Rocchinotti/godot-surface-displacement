@@ -1385,3 +1385,16 @@ func test_surface_queries() -> void:
 	check(absf(plain - pressed - deform.get_depth(c)) < 1e-6 and deform.get_depth(c) > 0.04, "the runtime deformation presses it down")
 	deform.queue_free()
 	await process_frame
+	# Audit #20: the CPU copy of a layer's height map follows its texture: after set_image() (as a
+	# reimport does) get_surface_height() reads the new map, here a flat one (relief the same
+	# everywhere), not the cached waves.
+	var relief_at := func(xz: Vector2) -> float:
+		return f.get_surface_height(Vector3(xz.x, 0.0, xz.y)) - f.ground_bake.sample_height(xz)
+	var q1 := Vector2(0.3, 0.2)
+	var q2 := Vector2(-0.45, 0.7)
+	var differed := absf(float(relief_at.call(q1)) - float(relief_at.call(q2))) > 1e-3
+	var flat := Image.create(16, 16, false, Image.FORMAT_RF)
+	flat.fill(Color(0.5, 0, 0))
+	(GADSMaterials.get_texture(f.layers[0], "height_texture") as ImageTexture).set_image(flat)
+	check(differed and absf(float(relief_at.call(q1)) - float(relief_at.call(q2))) < 1e-6,
+			"get_surface_height() reads a layer's height map again after its texture changed")

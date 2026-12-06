@@ -119,7 +119,10 @@ var _surface_paint_dirty := false
 var _baking := false
 var _no_ground := false # a runtime bake of existing ground meshes failed
 var _ground_texture: ImageTexture
-var _height_images := {} # layer height texture -> Image (FORMAT_RF, mip 0), for get_surface_height()
+# layer height texture -> {"img": Image (FORMAT_RF, mip 0), "forget": Callable connected to its
+# changed signal}, for get_surface_height(). Only the current layers' maps are kept (pruned in
+# _apply_layers) and an entry goes when its texture reports a change (a reimport, set_image).
+var _height_images := {}
 var _flat_height := NAN
 var _height_range := Vector2(-1.0, 1.0)
 var _origin := Vector3.ZERO
@@ -451,11 +454,19 @@ func _layer_h(m: ShaderMaterial, xz: Vector2) -> float:
 	return _layer_relief(m, xz) / depth if absf(depth) > 1e-9 else 0.0
 
 
+## Drops the CPU copy of [param tex] (its texture changed, or it is no longer a layer's).
+func _forget_height_image(tex: Texture2D) -> void:
+	var entry: Dictionary = _height_images.get(tex, {})
+	_height_images.erase(tex)
+	if not entry.is_empty() and is_instance_valid(tex) and tex.changed.is_connected(entry["forget"]):
+		tex.changed.disconnect(entry["forget"])
+
+
 func _layer_relief(m: ShaderMaterial, xz: Vector2) -> float:
 	var tex := GADSMaterials.get_texture(m, "height_texture")
 	if tex == null:
 		return 0.0
-	var img: Image = _height_images.get(tex)
+	var img: Image = (_height_images.get(tex, {}) as Dictionary).get("img")
 	if img == null:
 		img = tex.get_image()
 		if img == null:
@@ -465,7 +476,9 @@ func _layer_relief(m: ShaderMaterial, xz: Vector2) -> float:
 			img.decompress()
 		img.clear_mipmaps()
 		img.convert(Image.FORMAT_RF)
-		_height_images[tex] = img
+		var forget := _forget_height_image.bind(tex)
+		tex.changed.connect(forget)
+		_height_images[tex] = {"img": img, "forget": forget}
 	var size: Vector2 = _param(m, "texture_size_m")
 	var offset: Vector2 = _param(m, "planar_offset_m")
 	var rot := deg_to_rad(float(_param(m, "planar_rotation_deg")))
@@ -870,6 +883,9 @@ func _apply_layers() -> void:
 		effects[4].append(Vector4(edge_color.r, edge_color.g, edge_color.b, _param(m, "edge_amount")))
 		effects[5].append(Vector4(_param(m, "cavity_radius"), 0, 0, 0))
 	_set_param("layer_count", count)
+	for tex: Texture2D in _height_images.keys():
+		if not heights.has(tex):
+			_forget_height_image(tex)
 	# One array texture per channel (see GADSMaterials.build_layer_array): the shader samples all
 	# layers through a single texture unit, staying within the Compatibility 16-unit limit. Height
 	# keeps float precision (FORMAT_RF); the others are colour (FORMAT_RGBA8). Each slice keeps the
