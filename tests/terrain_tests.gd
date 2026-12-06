@@ -30,6 +30,9 @@ func _run() -> void:
 	await _test("collision_streams_by_distance", test_collision_streaming)
 	await _test("sparse_terrain_refuses_edits", test_sparse_edit_refused)
 	await _test("sparse_terrain_streaming_off_loads_whole", test_sparse_stream_off)
+	if DisplayServer.get_name() != "headless":
+		await _test("layer_arrays_compressed_and_shared", test_layer_arrays)
+	await _test("edits_resync_only_touched_regions", test_region_edit_sync)
 	await _test("validates_chunk_quads_and_region_headers", test_grid_validation)
 	await _test("streams_around_every_camera", test_streaming_cameras)
 	await _test("imports_heightmaps_as_regions", test_import_regions)
@@ -881,6 +884,98 @@ func test_sparse_edit_refused() -> void:
 	await process_frame
 	_clear_dir(dir)
 	_clear_dir(other)
+
+
+## Layer texture arrays (memory): VRAM-compressed sources (the demo's imported S3TC maps) stay in
+## their format, slice for slice the sources' own data with their mips; half-float heights stay
+## half float, 32-bit ones 32-bit; a layer at another size is resized and compressed alike; the
+## terrain's material and its detail field share one array per channel, and a terrain with the same
+## layers shares them too; a source texture that changes gets a new array; unused layer slots get
+## no slice.
+func test_layer_arrays() -> void:
+	const Builder := preload("res://demo/scenes/demo_builder.gd")
+	var ground := Builder.ground_material("forest_ground_04")
+	var rock := Builder.ground_material("rocks_ground_05")
+	var gravel := Builder.ground_material("gravel_stones")
+	var src_albedo := (ground.get_shader_parameter("albedo_texture") as Texture2D).get_image()
+	var src_height := (ground.get_shader_parameter("height_texture") as Texture2D).get_image()
+	var mat := GADSMaterials.combine_layers([ground, rock, gravel])
+	var albedo := mat.get_shader_parameter("layer_albedo") as Texture2DArray
+	var height := mat.get_shader_parameter("layer_height") as Texture2DArray
+	var a0 := albedo.get_layer_data(0)
+	print("  sources: albedo format %d %s, height format %d; arrays: albedo %d x%d, height %d" % [src_albedo.get_format(),
+		src_albedo.get_size(), src_height.get_format(), a0.get_format(), albedo.get_layers(), height.get_layer_data(0).get_format()])
+	check(src_albedo.is_compressed() and a0.get_format() == src_albedo.get_format() and albedo.get_layers() == 3
+		and a0.get_data() == src_albedo.get_data() and a0.has_mipmaps(),
+		"compressed albedo sources keep their format; slice 0 is the source's data with its mips (3 slices)")
+	check(height.get_layer_data(0).get_format() == Image.FORMAT_RH and height.get_layer_data(0).get_data() == src_height.get_data(),
+		"half-float heights stay half float, bit for bit")
+	var rf := Image.create(8, 8, true, Image.FORMAT_RF)
+	rf.fill(Color(0.123456, 0, 0))
+	var rf_arr := GADSMaterials.build_layer_array([ImageTexture.create_from_image(rf)], Image.FORMAT_RH, Color.WHITE)
+	check(rf_arr.get_layer_data(0).get_format() == Image.FORMAT_RF and rf_arr.get_layer_data(0).get_pixel(3, 3).r == rf.get_pixel(3, 3).r,
+		"a 32-bit float height map keeps its precision")
+	# A layer at half the size: resized to the shared size and compressed in the same format.
+	var small := src_albedo.duplicate() as Image
+	small.decompress()
+	small.resize(small.get_width() / 2, small.get_height() / 2)
+	small.generate_mipmaps()
+	small.compress(Image.COMPRESS_S3TC)
+	var mixed := GADSMaterials.build_layer_array([ground.get_shader_parameter("albedo_texture"), ImageTexture.create_from_image(small)],
+		Image.FORMAT_RGBA8, Color.WHITE)
+	check(mixed.get_layer_data(1).get_format() == src_albedo.get_format() and mixed.get_layer_data(1).get_size() == src_albedo.get_size(),
+		"a smaller compressed layer is resized and compressed alike (%d)" % mixed.get_layer_data(1).get_format())
+	# The terrain's material and its field share the arrays; a second terrain with the same layers too.
+	var t := make_terrain({"layers": [ground, rock, gravel] as Array[ShaderMaterial], "detail_field": true})
+	root.add_child(t)
+	var t2 := make_terrain({"layers": [ground, rock, gravel] as Array[ShaderMaterial], "detail_field": true})
+	root.add_child(t2)
+	await h.frames(3)
+	var fm := t.get_detail_field().get_material()
+	var shared := true
+	for ch in ["albedo", "normal", "orm", "height"]:
+		var arr: Variant = (t.get_material() as ShaderMaterial).get_shader_parameter("layer_" + ch)
+		shared = shared and arr != null and arr == fm.get_shader_parameter("layer_" + ch) \
+			and arr == (t2.get_material() as ShaderMaterial).get_shader_parameter("layer_" + ch)
+	check(shared, "the terrain material, its detail field and another terrain with the same layers share each array")
+	t.queue_free()
+	t2.queue_free()
+	# A changed source texture gets a new array.
+	var tex := ImageTexture.create_from_image(rf)
+	var first := GADSMaterials.build_layer_array([tex], Image.FORMAT_RH, Color.WHITE)
+	var again := GADSMaterials.build_layer_array([tex], Image.FORMAT_RH, Color.WHITE)
+	var changed := rf.duplicate() as Image
+	changed.fill(Color(0.5, 0, 0))
+	tex.set_image(changed)
+	var after := GADSMaterials.build_layer_array([tex], Image.FORMAT_RH, Color.WHITE)
+	check(first == again and after != first and is_equal_approx(after.get_layer_data(0).get_pixel(1, 1).r, 0.5),
+		"the same sources give the same array; a changed source a new one")
+	# Unused layer slots get no slice: one extra layer, two slices.
+	var two := GADSMaterials.combine_layers([ground, rock])
+	check((two.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == 2, "one extra layer: two slices")
+	await h.frames(2)
+
+
+## Editing a terrain of several regions re-slices only the regions the edit touches, and the store
+## still equals the edited maps split into regions (heights, the caches, splat).
+func test_region_edit_sync() -> void:
+	var t := make_terrain({"region_size": 16.0, "layers": [layer_material(2.0, Color(0.2, 0.6, 0.2)), layer_material(4.0, Color.GRAY)] as Array[ShaderMaterial]})
+	root.add_child(t)
+	await h.frames(2)
+	t.make_heights_editable() # (making a map editable splits it whole, once)
+	t.make_splat_editable()
+	var far_before: Variant = (t._regions[Vector2i(3, 3)] as Dictionary).get("height")
+	t.sculpt(t.to_global(Vector3(-28, 0, -28)), 3.0, GADSSculpt.Mode.RAISE, 1.0)
+	t.paint_splatmap(t.to_global(Vector3(-28, 0, -28)), 3.0, 1)
+	var same := true
+	for name in ["height", "heights", "w1", "w2", "splat"]:
+		var whole: Variant = t._region_coalesce(name)
+		var live: Variant = {"height": t._src.get("data"), "heights": t._heights, "w1": t._w1, "w2": t._w2, "splat": t._splat.get("data")}[name]
+		same = same and whole == live
+	check(t.get_region_grid() == Vector2i(4, 4) and same, "after a sculpt and a splat dab the store equals the edited maps")
+	check(is_same(far_before, (t._regions[Vector2i(3, 3)] as Dictionary).get("height")), "a region the edit did not touch kept its tile")
+	t.queue_free()
+	await h.frames(2)
 
 
 ## Review finding: a sparse terrain set to stream_radius = 0 must never be edited and saved from
