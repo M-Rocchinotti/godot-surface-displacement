@@ -425,7 +425,7 @@ func _process(delta: float) -> void:
 			_complete(_baker.finish())
 		else:
 			bake_progress.emit(_baker.get_progress(), _baker.get_triangle_count())
-	if not _cluster_nodes.is_empty() and _draw_snapshot() != _cluster_snapshot:
+	if not _cluster_nodes.is_empty() and _draw_changed():
 		_sync_clusters()
 		_update_fallback()
 	if is_streaming() or not _stream_request.is_empty():
@@ -1013,6 +1013,22 @@ func get_cluster_count() -> int:
 ## The internal children that draw a clustered bake's other clusters.
 func get_cluster_nodes() -> Array[MeshInstance3D]:
 	return _cluster_nodes
+
+
+## Whether a property the clusters copy differs from [member _cluster_snapshot] (per frame: compared
+## in place, no new array).
+func _draw_changed() -> bool:
+	var n := CLUSTER_SYNCED.size()
+	var count := get_surface_override_material_count()
+	if _cluster_snapshot.size() != n + count:
+		return true
+	for i in n:
+		if get(CLUSTER_SYNCED[i]) != _cluster_snapshot[i]:
+			return true
+	for s in count:
+		if get_surface_override_material(s) != _cluster_snapshot[n + s]:
+			return true
+	return false
 
 
 func _draw_snapshot() -> Array:

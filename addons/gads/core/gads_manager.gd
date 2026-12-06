@@ -789,7 +789,9 @@ func _push_views() -> void:
 ## [member camera_layers]. Only the [member camera_layers] bits of a mask are touched.
 func _update_cameras() -> void:
 	var stale := false
-	for cam in extra_cameras + parallax_only_cameras:
+	for cam in extra_cameras:
+		stale = stale or not is_instance_valid(cam)
+	for cam in parallax_only_cameras:
 		stale = stale or not is_instance_valid(cam)
 	if stale:
 		extra_cameras = _valid(extra_cameras)
