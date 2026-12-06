@@ -61,9 +61,11 @@ SUITES = [
 ]
 
 
-# Errors a suite provokes on purpose (regexes), allowed in its log. The terrain tests check that a
-# sparse terrain refuses edits, which reports an error per refused call.
+# Errors and warnings a suite provokes on purpose (regexes), allowed in its log: the logic tests add a
+# second deformation field (a warning), the terrain tests check that a sparse terrain refuses edits
+# (an error per refused call).
 EXPECTED = {
+    "logic tests": [r"another GADSDeformationField \(.*\) already drives the shader globals"],
     "terrain tests": [r"refused on a sparse \(region-file streamed\) terrain"],
 }
 

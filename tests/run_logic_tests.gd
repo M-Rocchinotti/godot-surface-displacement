@@ -110,6 +110,34 @@ func test_deformation_field() -> void:
 	var params: Vector4 = GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS)
 	check(params == Vector4(-4, -4, 8, 0.3) and GADSGlobals.get_value(GADSGlobals.DEFORM) == f.get_texture(),
 			"the field publishes its texture, window and depth to the shaders")
+	# Audit #22: a corrupt or foreign state is refused and changes nothing.
+	var bad := state.duplicate()
+	bad["data"] = PackedFloat32Array([0.1, 0.2, 0.3])
+	var no_cell := state.duplicate()
+	no_cell.erase("cell")
+	check(not f.set_state(bad) and not f.set_state(no_cell) and absf(at.call(0.5, 0.5) - 0.07) < 0.002,
+			"set_state() refuses data of the wrong size or a missing cell, keeping the marks")
+	# Audit #16: a second field does not take the shader globals from the first (it warns, on purpose);
+	# make_active() hands them over; the owner leaving hands them to the field still in the tree.
+	var f2 := GADSDeformationField.new()
+	f2.size_m = 4.0
+	f2.resolution = 64
+	holder.add_child(f2)
+	for i in 3:
+		f._process(0.0)
+		f2._process(0.0)
+	check(f.is_active() and not f2.is_active() and GADSDeformationField.find_active(self) == f
+			and GADSGlobals.get_value(GADSGlobals.DEFORM) == f.get_texture()
+			and (GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) as Vector4).z == 8.0,
+			"with two fields the first keeps the shader globals every frame")
+	f2.make_active()
+	f._process(0.0)
+	check(f2.is_active() and not f.is_active() and (GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) as Vector4).z == 4.0,
+			"make_active() hands the globals to the other field, and they stay there")
+	holder.remove_child(f2)
+	f2.free()
+	check(f.is_active() and GADSGlobals.get_value(GADSGlobals.DEFORM) == f.get_texture(),
+			"the active field leaving the tree hands the globals to the one that stays")
 	holder.queue_free()
 
 
