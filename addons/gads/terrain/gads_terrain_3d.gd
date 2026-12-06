@@ -280,7 +280,10 @@ var _region_loads := {} # Vector2i -> file path of a region load in progress (Re
 var _chunks: Array[MeshInstance3D] = []
 var _chunk_nodes := {} # Vector2i -> MeshInstance3D
 var _chunk_data := {} # Vector2i -> its arrays and LODs (kept for repainting)
-var _paint := {} # vertex index -> painted Vector2 weights (overrides the splat map or rules)
+# vertex index -> painted Vector2 weights (overrides the splat map or rules). Read by worker threads
+# through a snapshot bound when their task starts: never mutate a dictionary a task may hold (paint
+# into a copy and swap while any task runs), and only the main thread assigns the member.
+var _paint := {}
 var _paint_version := 0
 var _pending_version := {} # Vector2i -> _paint_version when its build started
 var _shapes := {} # Vector2i -> CollisionShape3D (streaming)
@@ -560,8 +563,9 @@ func paint_layer(world_position: Vector3, radius: float, layer: int, strength :=
 	var g0 := Vector2i(((centre - Vector2.ONE * radius - _origin) / _spacing).floor()).clamp(Vector2i.ZERO, Vector2i(_nx - 1, _nz - 1))
 	var g1 := Vector2i(((centre + Vector2.ONE * radius - _origin) / _spacing).ceil()).clamp(Vector2i.ZERO, Vector2i(_nx - 1, _nz - 1))
 	var target := Vector2(1.0 if layer == 1 else 0.0, 1.0 if layer == 2 else 0.0)
-	# Worker threads read the painted weights while they build chunks: paint into a copy then.
-	var paint := _paint if _pending.is_empty() else _paint.duplicate()
+	# Worker tasks (chunks, ground windows) hold the painted weights they started with: paint into a
+	# copy while any runs, so the dictionary a task reads never changes under it.
+	var paint := _paint if not is_streaming_busy() else _paint.duplicate()
 	var inner := radius * (1.0 - clampf(falloff, 0.0, 1.0))
 	var changed := false
 	for gz in range(g0.y, g1.y + 1):
@@ -608,6 +612,12 @@ func clear_paint() -> void:
 ## Refreshes the vertex colours of the chunks within local [param rect] and the field's ground
 ## data there.
 func _repaint(rect: Rect2) -> void:
+	# A ground window being built read the paint from before: make it again once it lands.
+	if _window_task >= 0:
+		_window_center = Vector2.INF
+	for w: Dictionary in _view_windows.values():
+		if w["task"] >= 0:
+			w["center"] = Vector2.INF
 	_repaint_chunks(rect)
 	_repaint_ground(rect)
 	_update_control_map()
@@ -753,8 +763,8 @@ func get_ground_texel() -> float:
 ## LOD and the dominant layer per texel, texel centres on the vertices (see
 ## [method get_ground_texel]). [param rect]: the local XZ part to cover (empty: all of it).
 ## Reads no node: a worker thread may call it.
-func make_ground_bake(rect := Rect2(), store := {}) -> GADSGroundBake:
-	var part := _ground_arrays(rect, store)
+func make_ground_bake(rect := Rect2(), store := {}, paint: Variant = null) -> GADSGroundBake:
+	var part := _ground_arrays(rect, store, paint)
 	if part.is_empty():
 		return null
 	var texel: float = part["texel"]
@@ -765,8 +775,9 @@ func make_ground_bake(rect := Rect2(), store := {}) -> GADSGroundBake:
 
 ## The ground data's texels within local [param rect] (all: empty): {"first" (the first texel's
 ## index on the terrain's texel grid), "size", "heights" (world), "codes", "texel"}, or {}. Sparse
-## ([param store] a resident-tile snapshot) takes the GDScript path reading those tiles.
-func _ground_arrays(rect := Rect2(), store := {}) -> Dictionary:
+## ([param store] a resident-tile snapshot) takes the GDScript path reading those tiles. A worker
+## passes the painted weights it was started with as [param paint] (null: the live ones).
+func _ground_arrays(rect := Rect2(), store := {}, paint: Variant = null) -> Dictionary:
 	if _nx < 2:
 		return {}
 	var extent := get_extent()
@@ -784,7 +795,8 @@ func _ground_arrays(rect := Rect2(), store := {}) -> Dictionary:
 		_ground_offset_cache = global_position
 	var gp := _ground_offset_cache
 	var holed := _hole_count > 0 if store.is_empty() else _region_dims.has("holes")
-	if ClassDB.class_exists(MESHER) and _paint.is_empty() and store.is_empty():
+	var painted: Dictionary = _paint if paint == null else paint
+	if ClassDB.class_exists(MESHER) and painted.is_empty() and store.is_empty():
 		var part: Dictionary = ClassDB.class_call_static(MESHER, &"ground_arrays", _grid_state(1), i0, Vector2i(w, d), texel, gp.y, layers.size())
 		part.merge({"first": i0, "size": Vector2i(w, d), "texel": texel})
 		if holed:
@@ -800,7 +812,7 @@ func _ground_arrays(rect := Rect2(), store := {}) -> Dictionary:
 			var i := z * w + x
 			heights[i] = _height_local(p.clamp(_origin, _origin + extent), store) + gp.y
 			var g := ((p - _origin) / _spacing).clamp(Vector2.ZERO, Vector2(_nx - 1, _nz - 1))
-			var wts := _weights_at(g, store)
+			var wts := _weights_at(g, store, painted)
 			var layer := 2 if wts.y >= 0.5 else (1 if wts.x >= 0.5 else 0)
 			codes[i] = layer if layer < layers.size() else -1
 	var out := {"first": i0, "size": Vector2i(w, d), "heights": heights, "codes": codes, "texel": texel}
@@ -2249,11 +2261,13 @@ func _rule_weights(normal_y: float, h: float) -> Vector2:
 	return out
 
 
-func _grid_weights(gx: int, gz: int, store := {}) -> Vector2:
+## [param paint]: a worker's snapshot of the painted weights (null: the live ones, main thread).
+func _grid_weights(gx: int, gz: int, store := {}, paint: Variant = null) -> Vector2:
 	gx = clampi(gx, 0, _nx - 1)
 	gz = clampi(gz, 0, _nz - 1)
-	if not _paint.is_empty():
-		var painted: Variant = _paint.get(gz * _nx + gx)
+	var p: Dictionary = _paint if paint == null else paint
+	if not p.is_empty():
+		var painted: Variant = p.get(gz * _nx + gx)
 		if painted != null:
 			return painted
 	if not _w1.is_empty():
@@ -2289,13 +2303,13 @@ func _grid_normal(x: int, z: int, store := {}) -> Vector3:
 
 
 ## Layer weights at grid position [param g] (fractional), bilinear between the vertices.
-func _weights_at(g: Vector2, store := {}) -> Vector2:
+func _weights_at(g: Vector2, store := {}, paint: Variant = null) -> Vector2:
 	var x0 := mini(floori(g.x), _nx - 2)
 	var z0 := mini(floori(g.y), _nz - 2)
 	var fx := g.x - x0
 	var fz := g.y - z0
-	var top := _grid_weights(x0, z0, store).lerp(_grid_weights(x0 + 1, z0, store), fx)
-	var bottom := _grid_weights(x0, z0 + 1, store).lerp(_grid_weights(x0 + 1, z0 + 1, store), fx)
+	var top := _grid_weights(x0, z0, store, paint).lerp(_grid_weights(x0 + 1, z0, store, paint), fx)
+	var bottom := _grid_weights(x0, z0 + 1, store, paint).lerp(_grid_weights(x0 + 1, z0 + 1, store, paint), fx)
 	return top.lerp(bottom, fz)
 
 
@@ -2351,20 +2365,21 @@ static func _ring(cq: int) -> Array[Vector2i]:
 ## collision)} (and "occluder"). Natively when the library is loaded (the same arrays as
 ## [method _chunk_arrays_gd], about thirty times faster). Reads no node: runs on worker threads
 ## while streaming.
-func _chunk_arrays(cx: int, cz: int, levels: int, store := {}) -> Dictionary:
+func _chunk_arrays(cx: int, cz: int, levels: int, store := {}, paint: Variant = null) -> Dictionary:
+	var painted: Dictionary = _paint if paint == null else paint
 	var out: Dictionary
 	if not store.is_empty():
 		# Sparse: the chunk's data lives in resident region tiles, which the native mesher (built for
 		# a whole-terrain grid state) cannot read, so the GDScript builder draws from the snapshot.
 		# Its one-texel apron comes from the neighbour regions that residency keeps resident, so the
 		# chunk's border vertices get the same heights and normals as the whole terrain -- no seam.
-		out = _chunk_arrays_gd(cx, cz, levels, store)
+		out = _chunk_arrays_gd(cx, cz, levels, store, painted)
 	elif not ClassDB.class_exists(MESHER):
-		out = _chunk_arrays_gd(cx, cz, levels)
+		out = _chunk_arrays_gd(cx, cz, levels, {}, painted)
 	else:
 		out = ClassDB.class_call_static(MESHER, &"build_chunk", _grid_state(levels), cx, cz)
-		if not _paint.is_empty():
-			_paint_chunk_colors(out, cx, cz)
+		if not painted.is_empty():
+			_paint_chunk_colors(out, cx, cz, painted)
 	if _chunk_has_holes(cx, cz, store):
 		_cut_chunk_holes(out, cx, cz, store)
 	return out
@@ -2641,12 +2656,11 @@ func _grid_state(levels: int) -> Dictionary:
 
 
 ## The painted weights (paint_layer()) on a natively built chunk's vertex colours.
-func _paint_chunk_colors(out: Dictionary, cx: int, cz: int) -> void:
+func _paint_chunk_colors(out: Dictionary, cx: int, cz: int, paint: Dictionary) -> void:
 	var cq := chunk_quads
 	var n := cq + 1
 	var arrays: Array = out["arrays"]
 	var colors: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
-	var paint := _paint
 	for z in n:
 		for x in n:
 			var painted: Variant = paint.get((cz * cq + z) * _nx + cx * cq + x)
@@ -2661,7 +2675,7 @@ func _paint_chunk_colors(out: Dictionary, cx: int, cz: int) -> void:
 ## [method _chunk_arrays] in GDScript (without the native library, or -- sparse -- reading the
 ## resident region tiles in [param store] instead of the whole maps). Reads no node: runs on worker
 ## threads while streaming.
-func _chunk_arrays_gd(cx: int, cz: int, levels: int, store := {}) -> Dictionary:
+func _chunk_arrays_gd(cx: int, cz: int, levels: int, store := {}, paint: Variant = null) -> Dictionary:
 	var cq := chunk_quads
 	var n := cq + 1
 	var gx0 := cx * cq
@@ -2696,7 +2710,7 @@ func _chunk_arrays_gd(cx: int, cz: int, levels: int, store := {}) -> Dictionary:
 			tangents[i * 4 + 1] = t.y
 			tangents[i * 4 + 2] = t.z
 			tangents[i * 4 + 3] = 1.0
-			var wts := _grid_weights(gx, gz, store)
+			var wts := _grid_weights(gx, gz, store, paint)
 			colors[i] = Color(wts.x, wts.y, 0.0, 1.0)
 			uvs[i] = Vector2(float(gx) * _spacing / extent.x, float(gz) * _spacing / extent.y)
 	# The height error of each LOD: the finest grid against the LOD's triangles.
@@ -2935,7 +2949,7 @@ func _update_stream(points: PackedVector2Array) -> void:
 		if _pending.size() >= MAX_STREAM_TASKS:
 			break
 		var key: Vector2i = item[1]
-		_pending[key] = WorkerThreadPool.add_task(_build_task.bind(key, levels, snap), false, "GADS terrain chunk")
+		_pending[key] = WorkerThreadPool.add_task(_build_task.bind(key, levels, snap, _paint), false, "GADS terrain chunk")
 		_pending_version[key] = _paint_version
 	# Hysteresis: a chunk goes only once well beyond the radius, so a camera on the edge does not
 	# rebuild it back and forth.
@@ -3043,8 +3057,8 @@ func _chunk_region_ready(key: Vector2i) -> bool:
 
 ## Worker thread: one chunk's arrays. [param store] is the resident-tile snapshot for a sparse
 ## terrain (empty otherwise); the task reads only it, never the live _regions.
-func _build_task(key: Vector2i, levels: int, store := {}) -> void:
-	var data := _chunk_arrays(key.x, key.y, levels, store)
+func _build_task(key: Vector2i, levels: int, store: Dictionary, paint: Dictionary) -> void:
+	var data := _chunk_arrays(key.x, key.y, levels, store, paint)
 	_mutex.lock()
 	_results[key] = data
 	_mutex.unlock()
@@ -3146,7 +3160,7 @@ func _update_ground_window(xz: Vector2) -> void:
 	# Sparse: hand the job the same resident-tile snapshot the chunks use (the window stays within the
 	# near regions residency keeps loaded), so it reads tiles rather than the empty whole maps.
 	var snap := _regions.duplicate() if _sparse_active() else {}
-	_window_task = WorkerThreadPool.add_task(_window_job.bind(rect, snap), false, "GADS terrain ground data")
+	_window_task = WorkerThreadPool.add_task(_window_job.bind(rect, snap, _paint), false, "GADS terrain ground data")
 
 
 ## Makes the ground windows again (all cameras').
@@ -3199,19 +3213,19 @@ func _update_view_windows() -> void:
 		w["center"] = xz
 		_ground_offset_cache = global_position
 		var snap := _regions.duplicate() if _sparse_active() else {}
-		w["task"] = WorkerThreadPool.add_task(_view_window_job.bind(Rect2(xz - side * 0.5, side), snap, w), false, "GADS terrain ground data")
+		w["task"] = WorkerThreadPool.add_task(_view_window_job.bind(Rect2(xz - side * 0.5, side), snap, w, _paint), false, "GADS terrain ground data")
 
 
-func _view_window_job(rect: Rect2, store: Dictionary, w: Dictionary) -> void:
-	var bake := make_ground_bake(rect, store)
+func _view_window_job(rect: Rect2, store: Dictionary, w: Dictionary, paint: Dictionary) -> void:
+	var bake := make_ground_bake(rect, store, paint)
 	var lift := clampf(ground_data_error(rect, store) + 0.002, 0.002, 0.1)
 	_mutex.lock()
 	w["result"] = {"bake": bake, "lift": lift}
 	_mutex.unlock()
 
 
-func _window_job(rect: Rect2, store := {}) -> void:
-	var bake := make_ground_bake(rect, store)
+func _window_job(rect: Rect2, store: Dictionary, paint: Dictionary) -> void:
+	var bake := make_ground_bake(rect, store, paint)
 	var lift := clampf(ground_data_error(rect, store) + 0.002, 0.002, 0.1)
 	_mutex.lock()
 	_window_result = {"bake": bake, "lift": lift}

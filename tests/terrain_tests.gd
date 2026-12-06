@@ -2247,6 +2247,44 @@ func test_painting() -> void:
 	check(found.r > 0.99, "a streamed chunk built later carries what was painted there")
 	holder.queue_free()
 	await process_frame
+	# Audit I1: painting while worker tasks (chunks, the ground window) read the painted weights never
+	# changes the dictionary a task holds: paint_layer swaps in a copy, set_painted_weights and
+	# clear_paint assign a new one. Stress it with the camera moving every frame.
+	var holder2 := Node3D.new()
+	root.add_child(holder2)
+	var cam2 := Camera3D.new()
+	holder2.add_child(cam2)
+	cam2.position = Vector3(-24, 30, -24)
+	var rt := make_terrain({"stream_radius": 12.0, "layers": [grass, mud] as Array[ShaderMaterial], "slope_layer": 0, "height_layer": 0, "detail_field": true})
+	holder2.add_child(rt)
+	rt.stream_camera = rt.get_path_to(cam2)
+	await _settle(rt)
+	rt.paint_layer(Vector3(-24, 0, -24), 2.0, 1)
+	var busy_seen := 0
+	var kept := true
+	for i in 90:
+		cam2.position = Vector3(-24 + i * 0.6, 30, -24 + i * 0.6)
+		await process_frame
+		var held: Dictionary = rt._paint
+		var n := held.size()
+		var busy := rt.is_streaming_busy()
+		match i % 3:
+			0: rt.paint_layer(Vector3(cam2.position.x, 0, cam2.position.z), 1.5, 2)
+			1: rt.set_painted_weights(rt.get_painted_weights())
+			2: rt.paint_layer(Vector3(cam2.position.x + 3, 0, cam2.position.z), 1.0, 1)
+		if busy:
+			busy_seen += 1
+			kept = kept and held.size() == n and not is_same(held, rt._paint)
+	check(busy_seen > 0 and kept, "painting while %d frames' worker tasks ran left the dictionaries they hold unchanged" % busy_seen)
+	var last := Vector3(cam2.position.x - 3, 0, cam2.position.z - 3) # inside the 64 m terrain
+	rt.paint_layer(last, 1.0, 1)
+	await _settle(rt)
+	check(rt.get_layer_weights(last).distance_to(Vector2(1, 0)) < 0.01, "the last paint stands after the tasks settle (%s at %s)" % [rt.get_layer_weights(last), last])
+	rt.clear_paint()
+	await _settle(rt)
+	check(rt.get_layer_weights(last) == Vector2.ZERO and rt.get_painted_weights().is_empty(), "clear_paint() while streaming clears it")
+	holder2.queue_free()
+	await process_frame
 
 
 ## A navigation mesh baked from a scene with a terrain (and its detail field) follows the
