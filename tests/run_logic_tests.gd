@@ -1300,6 +1300,13 @@ func _procedural_checks(label: String) -> void:
 			pit.set_pixel(x, y, Color(clampf(r * r, 0.0, 1.0), 0, 0))
 	var ao_pit := GADSProcedural.ao_image(pit, 0.1, Vector2.ONE, 0.2)
 	var curv_bump := GADSProcedural.curvature_image(GADSProcedural.height_image("craters", 64, {"count": 1, "scale": 1, "roughness": 0.0}), 3.0)
+	# Audit I12: scale and spot count are bounded before the generator runs (warnings expected).
+	var big := GADSProcedural._bounded_params("craters", 4096, {"scale": 64})
+	var huge := GADSProcedural._bounded_params("noise", 256, {"scale": 100000})
+	var small := GADSProcedural._bounded_params("craters", 512, {"scale": 4})
+	check(int(big.get("count", 0)) > 0 and int(big["count"]) * 4096.0 * 4096.0 <= GADSProcedural.MAX_SPOT_WORK
+			and float(huge["scale"]) == GADSProcedural.MAX_SCALE and not small.has("count"),
+			"craters on a large map get a bounded spot count, a huge scale is capped, defaults stay (count %s)" % big.get("count"))
 	check(ao_flat.count(1.0) == ao_flat.size() and ao_pit.get_pixel(16, 16).r < 0.8 and ao_pit.get_pixel(0, 0).r > ao_pit.get_pixel(16, 16).r,
 		"occlusion is 1 on flat ground and lower in a pit (%.2f)" % ao_pit.get_pixel(16, 16).r)
 	var curv := curv_bump.get_data().to_float32_array()

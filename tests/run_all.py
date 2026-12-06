@@ -61,12 +61,13 @@ SUITES = [
 ]
 
 
-# Errors and warnings a suite provokes on purpose (regexes), allowed in its log: the logic tests add a
-# second deformation field (a warning), the terrain tests check that a sparse terrain refuses edits
-# (an error per refused call), snaps an invalid chunk_quads (a warning) and refuses a corrupt
-# region header (an error).
+# Errors and warnings a suite provokes on purpose (regexes), allowed in its log. Logic tests: a
+# second deformation field and bounded procedural parameters (warnings). Terrain tests: a sparse
+# terrain refusing edits (an error per call), an invalid chunk_quads snapped (a warning) and a
+# corrupt region header refused (an error).
 EXPECTED = {
-    "logic tests": [r"another GADSDeformationField \(.*\) already drives the shader globals"],
+    "logic tests": [r"another GADSDeformationField \(.*\) already drives the shader globals",
+                    r"GADS: procedural (craters|noise): (scale|\d+ spots)"],
     "terrain tests": [r"refused on a sparse \(region-file streamed\) terrain",
                       r"chunk_quads 48 is not a power of two", r"region files in .* have an invalid header"],
 }
