@@ -331,14 +331,20 @@ void fragment() {
 	// pre-pass depth, and the two passes are separately compiled shaders whose arithmetic can
 	// differ in the last bit (1.3 % of the pixels in the depth test). Rounding the depth to 12
 	// mantissa bits (0.25 mm at 2 m) makes the two agree except where a value falls right on a
-	// rounding step: a few pixels per million (README, Limitations).
+	// rounding step: a few pixels per million (README, Limitations). The mantissa is taken of the
+	// distance to whichever end of 0..1 is nearer: with reversed Z the depth itself (about near/z),
+	// with a conventional depth range 1 - depth -- rounding a depth close to 1 directly would step
+	// by a fixed 2^-13, centimetres a few metres out.
 	vec4 clip = PROJECTION_MATRIX * vec4(VERTEX + offset_view, 1.0);
 	float depth = clip.z / clip.w;
 #if CURRENT_RENDERER == RENDERER_COMPATIBILITY
 	depth = depth * 0.5 + 0.5; // OpenGL clip depth is -1..1; DEPTH (gl_FragDepth) is 0..1
 #endif
-	float depth_step = exp2(floor(log2(max(depth, 1e-30))) - 12.0);
-	DEPTH = round(depth / depth_step) * depth_step;
+	bool depth_far_half = depth > 0.5;
+	float depth_r = depth_far_half ? 1.0 - depth : depth;
+	float depth_step = exp2(floor(log2(max(depth_r, 1e-30))) - 12.0);
+	depth_r = round(depth_r / depth_step) * depth_step;
+	DEPTH = depth_far_half ? 1.0 - depth_r : depth_r;
 	if (IN_SHADOW_PASS) {
 		// Shadow maps get the rasterized depth: the march does not run there (no offset), and
 		// the rounding would only quantize the caster (by centimetres over a long cascade).
