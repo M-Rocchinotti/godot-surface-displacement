@@ -97,6 +97,8 @@ func data_changed() -> void:
 # The sampling cache: data as 32-bit floats (RGBA a texel), decoded in bulk by the engine once
 # instead of 16 get_pixel calls a sample (16 bytes a texel while queries run). Guarded, so samples
 # may run on several threads (as reading the image was); everything else a sample uses is local.
+# Not lock-free on purpose: copying the reference while another thread replaces it can take a freed
+# array (GDScript has no atomic reference swap); the logic tests sample from worker threads.
 var _texels := PackedFloat32Array()
 var _texels_of: Image
 var _cache_lock := Mutex.new()

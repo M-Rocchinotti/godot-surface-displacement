@@ -754,6 +754,24 @@ func test_ground_bake_sampling() -> void:
 		beyond_ok = beyond_ok and absf(bake.sample_height(Vector2(bake.origin.x + 12.0, z)) - (0.1 * (n - 1) + 0.3 * tz)) < 1e-4
 	check(beyond_ok and absf(bake.sample_height(bake.origin + Vector2(20.0, 20.0)) - (0.1 * (n - 1) + 0.3 * (n - 1))) < 1e-4,
 			"beyond the bake the height continues its edge smoothly")
+	# Worker threads sample while the main thread writes a far texel and drops the cache: each sample
+	# reads one whole cache (lock-free), so the ramp where nothing is written stays exact.
+	var bad := [0, 0, 0, 0]
+	var task := WorkerThreadPool.add_group_task(func(w: int) -> void:
+		for k in 2000:
+			var p := Vector2(0.1 + 0.0002 * k, 3.3 + 0.1 * w)
+			var t := (p - bake.origin) / bake.texel_size - Vector2(0.5, 0.5)
+			if absf(bake.sample_height(p) - (0.1 * t.x + 0.3 * t.y)) > 1e-4:
+				bad[w] += 1, 4)
+	for k in 200:
+		bake.write(n - 1, n - 1, 1.0 + 0.001 * (k % 7), 0)
+		if k % 50 == 0:
+			bake.data_changed()
+	WorkerThreadPool.wait_for_group_task_completion(task)
+	bake.write(n - 1, n - 1, 1.0, 0)
+	var corner_c := bake.origin + (Vector2(n - 1, n - 1) + Vector2(0.5, 0.5)) * bake.texel_size
+	check(bad == [0, 0, 0, 0] and absf(bake.sample_height(corner_c) - 1.0) < 1e-3,
+			"sampling from worker threads during write() and data_changed() reads whole caches; write() keeps the cache in step")
 
 	# Steps are judged by slope, whatever the texel size: at 5 cm texels (limit 4 cm) and at 20 cm
 	# texels (limit 16 cm) a 30-degree slope stays ground and a 45-degree one does not. (A kerb
