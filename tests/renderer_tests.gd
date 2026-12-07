@@ -122,8 +122,8 @@ func _test_variants() -> void:
 ## material_override; a material on the mesh's surface relies on the instance uniform, which Godot
 ## 4.7.2's OpenGL honours (checked here with the cost view: no parallax march on the baked mesh).
 ## A layered material from the demo's imported (VRAM-compressed) maps keeps them compressed in its
-## texture arrays, half-float heights included, and draws its main layer like the plain material on
-## this renderer.
+## texture arrays (Forward+ and Mobile; Compatibility hands the maps back decompressed), half-float
+## heights included, and draws its main layer like the plain material on this renderer.
 func _test_layered_arrays() -> void:
 	print("\n== compressed layer arrays draw")
 	var plain := Builder.ground_material("forest_ground_04")
@@ -154,8 +154,10 @@ func _test_layered_arrays() -> void:
 				sum += img.get_pixel(x, y).get_luminance()
 		means.append(sum / ((SIZE.y / 4) * (SIZE.x / 4)))
 	print("  arrays: albedo format %d, height format %d; mean luminance plain %.4f, layered %.4f" % [albedo.get_format(), height.get_format(), means[0], means[1]])
-	check(albedo.is_compressed() and height.get_format() == Image.FORMAT_RH and means[1] > 0.05 and absf(means[0] - means[1]) < 0.01,
-		"a layered material's compressed arrays draw its main layer like the plain material")
+	# Compatibility reads textures back decompressed (get_image() is RGBA8 there), so its arrays stay RGBA8.
+	var compressed_ok := albedo.is_compressed() or RenderingServer.get_rendering_device() == null
+	check(compressed_ok and height.get_format() == Image.FORMAT_RH and means[1] > 0.05 and absf(means[0] - means[1]) < 0.01,
+		"a layered material's arrays (compressed where the renderer hands back compressed maps) draw its main layer like the plain material")
 
 
 func _test_baked() -> void:

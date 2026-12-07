@@ -353,7 +353,9 @@ func test_layered() -> void:
 	# set_texture() on a material not upgraded yet upgrades it first, then sets slice 0.
 	var old2 := _old_layout(layered, plain)
 	GADSMaterials.set_texture(old2, "orm_texture", plain.get_shader_parameter("orm_texture"))
-	var albedo0 := (old2.get_shader_parameter("layer_albedo") as Texture2DArray).get_layer_data(0)
+	var albedo0 := (old2.get_shader_parameter("layer_albedo") as Texture2DArray).get_layer_data(0).duplicate() as Image
+	if albedo0.is_compressed(): # the source's own (imported) compression, kept in the array
+		albedo0.decompress()
 	var plain_albedo := (plain.get_shader_parameter("albedo_texture") as Texture2D).get_image().duplicate() as Image
 	if plain_albedo.is_compressed():
 		plain_albedo.decompress()
