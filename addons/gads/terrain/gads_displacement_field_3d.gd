@@ -323,7 +323,9 @@ func _lv(lv: int) -> int:
 ## as close to the camera (no distance fade): the ground, plus its layers' relief (the height
 ## maps' full resolution, bilinear like the GPU), minus the runtime deformation; the ground alone
 ## where the field does not displace. NAN outside the ground data. For gameplay on the relief:
-## feet, decals, projectiles, picking.
+## feet, decals, projectiles, picking. The first call after the layers change reads their height
+## maps into caches: make it on the main thread before querying from worker threads (the ground
+## data's own sampling, [method GADSGroundBake.sample], is thread-safe).
 func get_surface_height(world_position: Vector3) -> float:
 	var deformation := GADSDeformationField.find_active(get_tree()) if is_inside_tree() else null
 	return _surface_height(world_position, deformation)
@@ -335,8 +337,9 @@ func _surface_height(world_position: Vector3, deformation: GADSDeformationField)
 	var xz := Vector2(world_position.x, world_position.z)
 	if ground_bake == null or not ground_bake.get_rect().has_point(xz):
 		return NAN
-	var w: Color = ground_bake._sample(xz, false)
-	var ground: float = ground_bake._s_height
+	var s := ground_bake._sample(xz, false)
+	var w := Color(s[0], s[1], s[2], s[3])
+	var ground: float = s[4]
 	var count := mini(layers.size(), MAX_LAYERS)
 	var sum := 0.0
 	for i in MAX_LAYERS:

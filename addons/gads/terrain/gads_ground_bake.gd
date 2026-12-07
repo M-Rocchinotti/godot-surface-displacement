@@ -54,19 +54,19 @@ func get_height_range() -> Vector2:
 ## Height (m), normal and field-layer weights at world [param xz], exactly as the field's shaders
 ## compute them (gads_ground.gdshaderinc): {"height": float, "normal": Vector3, "weights": Color}.
 func sample(xz: Vector2) -> Dictionary:
-	var w := _sample(xz, true)
-	return {"height": _s_height, "normal": Vector3(-_s_slope.x, 1.0, -_s_slope.y).normalized(), "weights": w}
+	var s := _sample(xz, true)
+	return {"height": s[4], "normal": Vector3(-s[5], 1.0, -s[6]).normalized(), "weights": Color(s[0], s[1], s[2], s[3])}
 
 
 ## Ground height (m) at world [param xz], see [method sample].
 func sample_height(xz: Vector2) -> float:
-	_sample(xz, false)
-	return _s_height
+	return _sample(xz, false)[4]
 
 
 ## Field-layer weights (r = layer 0 ...) at world [param xz], see [method sample].
 func sample_weights(xz: Vector2) -> Color:
-	return _sample(xz, false)
+	var s := _sample(xz, false)
+	return Color(s[0], s[1], s[2], s[3])
 
 
 ## Writes texel ([param x], [param y]) of [member data] as [method encode] makes it, keeping the
@@ -74,6 +74,7 @@ func sample_weights(xz: Vector2) -> Color:
 func write(x: int, y: int, height: float, layer: int) -> void:
 	var c := encode(height, layer)
 	data.set_pixel(x, y, c)
+	_cache_lock.lock()
 	if _texels_of == data and not _texels.is_empty():
 		var s := data.get_pixel(x, y) # as stored (half floats)
 		var i := (y * data.get_width() + x) * 4
@@ -81,44 +82,44 @@ func write(x: int, y: int, height: float, layer: int) -> void:
 		_texels[i + 1] = s.g
 		_texels[i + 2] = s.b
 		_texels[i + 3] = s.a
+	_cache_lock.unlock()
 
 
 ## Drops the sampling cache after [member data] was changed in place (not needed after
 ## [method write] or assigning a new image).
 func data_changed() -> void:
+	_cache_lock.lock()
 	_texels = PackedFloat32Array()
 	_texels_of = null
+	_cache_lock.unlock()
 
 
 # The sampling cache: data as 32-bit floats (RGBA a texel), decoded in bulk by the engine once
-# instead of 16 get_pixel calls a sample (16 bytes a texel while queries run); and the last
-# sample's results.
+# instead of 16 get_pixel calls a sample (16 bytes a texel while queries run). Guarded, so samples
+# may run on several threads (as reading the image was); everything else a sample uses is local.
 var _texels := PackedFloat32Array()
 var _texels_of: Image
-var _s_height := 0.0
-var _s_slope := Vector2.ZERO
-var _sh := PackedFloat64Array()
-var _sc := PackedInt32Array() # layer code + 16 where covered
+var _cache_lock := Mutex.new()
 
 
-func _ensure_texels() -> void:
-	if _texels_of == data and not _texels.is_empty():
-		return
-	var img := data.duplicate() as Image
-	img.convert(Image.FORMAT_RGBAF) # half -> float is exact (8 bits would truncate the codes)
-	_texels = img.get_data().to_float32_array()
-	_texels_of = data
-	if _sh.size() != 16:
-		_sh.resize(16)
-		_sc.resize(16)
+## The float cache of [member data] (made on first use).
+func _cached_texels() -> PackedFloat32Array:
+	_cache_lock.lock()
+	if _texels_of != data or _texels.is_empty():
+		var img := data.duplicate() as Image
+		img.convert(Image.FORMAT_RGBAF) # half -> float is exact (8 bits would truncate the codes)
+		_texels = img.get_data().to_float32_array()
+		_texels_of = data
+	var out := _texels
+	_cache_lock.unlock()
+	return out
 
 
-## The weights at [param xz]; the height (and with [param slope] the gradient) into _s_height /
-## _s_slope. The shaders' decode (gads_ground.gdshaderinc), from the float cache, in locals (GDScript
-## member and call overheads dominate here: gameplay samples this thousands of times a frame).
-func _sample(xz: Vector2, slope: bool) -> Color:
-	_ensure_texels()
-	var tx := _texels
+## At [param xz]: [weights r, g, b, a, height, and with [param slope] the gradient x, z]. The
+## shaders' decode (gads_ground.gdshaderinc) from the float cache, in locals only (thread-safe;
+## GDScript member and call overheads dominate here: gameplay samples it thousands of times a frame).
+func _sample(xz: Vector2, slope: bool) -> PackedFloat64Array:
+	var tx := _cached_texels()
 	var sx := data.get_width()
 	var sy := data.get_height()
 	var t := (xz - origin) / texel_size - Vector2(0.5, 0.5)
@@ -127,8 +128,10 @@ func _sample(xz: Vector2, slope: bool) -> Color:
 	var f := t - Vector2(i0x, i0y)
 	var hmin := height_min
 	var hrange := height_range
-	var sh := _sh
-	var sc := _sc
+	var sh := PackedFloat64Array()
+	sh.resize(16)
+	var sc := PackedInt32Array() # layer code + 16 where covered
+	sc.resize(16)
 	var covered_sum := 0.0
 	var covered_count := 0
 	var k := 0
@@ -159,15 +162,16 @@ func _sample(xz: Vector2, slope: bool) -> Color:
 	var w1 := _one_hot(sh, sc, 6, lim)
 	var w2 := _one_hot(sh, sc, 9, lim)
 	var w3 := _one_hot(sh, sc, 10, lim)
+	var g := Vector2.ZERO
 	if slope:
 		var inv := 2.0 * texel_size
 		var g0 := Vector2(sh[6] - sh[4], sh[9] - sh[1]) / inv
 		var g1 := Vector2(sh[7] - sh[5], sh[10] - sh[2]) / inv
 		var g2 := Vector2(sh[10] - sh[8], sh[13] - sh[5]) / inv
 		var g3 := Vector2(sh[11] - sh[9], sh[14] - sh[6]) / inv
-		_s_slope = g0.lerp(g1, f.x).lerp(g2.lerp(g3, f.x), f.y)
-	_s_height = lerpf(lerpf(sh[5], sh[6], f.x), lerpf(sh[9], sh[10], f.x), f.y)
-	return w0.lerp(w1, f.x).lerp(w2.lerp(w3, f.x), f.y)
+		g = g0.lerp(g1, f.x).lerp(g2.lerp(g3, f.x), f.y)
+	var w := w0.lerp(w1, f.x).lerp(w2.lerp(w3, f.x), f.y)
+	return PackedFloat64Array([w.r, w.g, w.b, w.a, lerpf(lerpf(sh[5], sh[6], f.x), lerpf(sh[9], sh[10], f.x), f.y), g.x, g.y])
 
 
 ## The layer of cell [param c] of the 4 x 4 neighbourhood _sample read ([param sh] heights,
