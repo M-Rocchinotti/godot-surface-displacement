@@ -1056,6 +1056,20 @@ func test_sparse_stream_off() -> void:
 		"the files hold the edit (%.3f m raised) and the far region's real heights and splat (not flat)" % (back.get_height(probe) - src_probe))
 	back.queue_free()
 	await process_frame
+	# 1b. Set to 0 while out of the tree: it loads whole when it enters again, not flat.
+	var out: GADSTerrain3D = make.call()
+	holder.add_child(out)
+	out.stream_camera = out.get_path_to(cam)
+	check(out.load_regions(dir) and out._sparse_active(), "loaded sparsely (out-of-tree case)")
+	await _settle(out)
+	holder.remove_child(out)
+	out.stream_radius = 0.0
+	holder.add_child(out)
+	await process_frame
+	check(not out._sparse and out.heightmap != null and absf(out.get_height(far) - src_far) < 1e-4,
+		"set to 0 out of the tree, it loads the whole maps on entering (far height %.4f, source %.4f)" % [out.get_height(far), src_far])
+	out.queue_free()
+	await process_frame
 	# 2. The files cannot be read: it stays sparse, refuses the edit and writes nothing.
 	_clear_dir(dir)
 	src = GADSTerrain3D.new()
