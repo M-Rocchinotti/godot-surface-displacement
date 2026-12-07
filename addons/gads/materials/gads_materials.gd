@@ -364,15 +364,23 @@ const LAYER_CHANNELS := {
 }
 
 
-## How many slices [param material]'s layer arrays need: the main layer and every extra layer up to
-## the last one in use (layer_amount above 0); unused slots after it get no slice (the shaders skip a
-## layer whose amount is 0, so they never sample one).
-static func _used_slices(amount: Variant) -> int:
-	var n := 1
+## How many slices a layered material's arrays need: the main layer and every extra layer up to the
+## last one that is defined -- it has a source texture in any channel of [param sources] (channel ->
+## [main, layer 1, ...]), its [param amount] is above 0, or it is among the first [param defined]
+## layers given. Empty slots after that get no slice (the shaders skip a layer whose amount is 0).
+## A defined layer keeps its slice at amount 0, so raising its layer_amount at runtime (snow fading
+## in) samples its own maps; only enabling a slot that was never defined would not.
+static func _used_slices(amount: Variant, sources: Dictionary, defined := 0) -> int:
+	var n := 1 + mini(defined, LAYERED_LAYERS)
 	if amount is PackedFloat32Array or amount is Array:
 		for i in mini(amount.size(), LAYERED_LAYERS):
 			if float(amount[i]) > 0.0:
-				n = i + 2
+				n = maxi(n, i + 2)
+	for list: Variant in sources.values():
+		if list is Array:
+			for i in range(1, mini((list as Array).size(), LAYERED_LAYERS + 1)):
+				if (list as Array)[i] is Texture2D:
+					n = maxi(n, i + 1)
 	return n
 
 
@@ -409,7 +417,7 @@ static func set_texture(material: ShaderMaterial, name: String, texture: Texture
 			list.resize(LAYERED_LAYERS + 1)
 			list[0] = texture
 			sources[channel] = list
-			var used := _used_slices(material.get_shader_parameter("layer_amount"))
+			var used := _used_slices(material.get_shader_parameter("layer_amount"), sources)
 			material.set_shader_parameter("layer_" + channel, build_layer_array(list.slice(0, used), LAYER_CHANNELS[channel][1], LAYER_CHANNELS[channel][2]))
 			material.set_meta(&"gads_layer_sources", sources)
 			return
@@ -446,7 +454,6 @@ static func upgrade_layered(material: ShaderMaterial) -> bool:
 	if not needs_layer_upgrade(material):
 		return false
 	var sources := {}
-	var used := _used_slices(material.get_shader_parameter("layer_amount"))
 	for channel: String in LAYER_CHANNELS:
 		var spec: Array = LAYER_CHANNELS[channel]
 		var list: Array[Texture2D] = [material.get_shader_parameter(spec[0]) as Texture2D]
@@ -455,7 +462,10 @@ static func upgrade_layered(material: ShaderMaterial) -> bool:
 			var img: Image = arr.get_layer_data(i) if arr != null and i < arr.get_layers() else null
 			list.append(ImageTexture.create_from_image(img) if img != null and not img.is_empty() else null)
 		sources[channel] = list
-		material.set_shader_parameter("layer_" + channel, build_layer_array(list.slice(0, used), spec[1], spec[2]))
+	var used := _used_slices(material.get_shader_parameter("layer_amount"), sources)
+	for channel: String in LAYER_CHANNELS:
+		var spec: Array = LAYER_CHANNELS[channel]
+		material.set_shader_parameter("layer_" + channel, build_layer_array((sources[channel] as Array).slice(0, used), spec[1], spec[2]))
 	material.set_meta(&"gads_layer_sources", sources)
 	return true
 
@@ -500,7 +510,7 @@ static func _apply_layer_arrays(material: ShaderMaterial, layers: Array) -> void
 		normal_strength.append(float(layer.get("normal_strength", LAYER_PARAMETER_DEFAULTS["normal_strength"])))
 		tint.append(_layer_tint_vec4(layer.get("tint", Color.WHITE)))
 	var sources := {"albedo": albedos, "normal": normals, "orm": orms, "height": heights}
-	var used := _used_slices(amount)
+	var used := _used_slices(amount, sources, layers.size())
 	for channel: String in LAYER_CHANNELS:
 		var spec: Array = LAYER_CHANNELS[channel]
 		material.set_shader_parameter("layer_" + channel, build_layer_array((sources[channel] as Array).slice(0, used), spec[1], spec[2]))

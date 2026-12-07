@@ -388,7 +388,9 @@ through `set_texture()` and is undoable.
 one format (the imported S3TC / RGTC / BPTC desktop or ETC2 / ASTC mobile textures): a slice at the
 array's size is the source's own data with its mips, a smaller (or empty) one is resized and
 compressed the same way. Height is half float (32-bit float where a source map is). Each array has
-one slice per layer in use, and arrays are shared: the same source textures give the same array, so
+one slice per defined layer -- the slice count follows the layers that are defined (given,
+with maps, or an amount above 0), not their current layer_amount, so a layer faded in at runtime
+from amount 0 has its own slice -- and arrays are shared: the same source textures give the same array, so
 a terrain's material, its detail field and other terrains with the same layers hold one copy. The
 demo's hills terrain (three layers of 1024 x 1024 maps) keeps 16 MB of layer arrays (DXT1 albedo
 and ORM, RGTC normal, half-float height) where it took 171 MB (material and field each with four

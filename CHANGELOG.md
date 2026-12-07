@@ -146,7 +146,8 @@ Measured with the new `tests/perf_bench.gd` and `tests/benchmark.gd` on the GTX 
 
 - **Layer texture arrays** keep the sources' VRAM compression (a slice at the array's size is the
   source's own data and mips; a resized or empty one is compressed alike, else RGBA8 as before),
-  store height as half float (32-bit float where a source is), get one slice per layer in use and
+  store height as half float (32-bit float where a source is), get one slice per defined layer (not per
+  layer at a non-zero amount, so one faded in at runtime keeps its own maps) and
   are shared by source textures: a terrain's material, its detail field and other terrains with
   the same layers hold one copy. Hills demo: layer arrays 171 MB -> 16 MB, the scene's texture
   memory 314 MB -> 159 MB, `GADSTerrain3D.rebuild()` 2.44 s -> 0.18 s.

@@ -348,7 +348,7 @@ func test_layered() -> void:
 		after.append(GADSMaterials.needs_layer_upgrade(old)))
 	var d_old := _mean_difference(plain_img, old_img)
 	print("  pre-1.1 layered material after GADS.surface(): mean difference %.5f" % d_old)
-	check(needed and after == [false] and (old.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == 1
+	check(needed and after == [false] and (old.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == GADSMaterials.LAYERED_LAYERS + 1
 			and d_old < 0.003, "GADS.surface() upgrades a pre-1.1 layered material on a plain MeshInstance3D; it draws slice 0 = main (%.5f)" % d_old)
 	# set_texture() on a material not upgraded yet upgrades it first, then sets slice 0.
 	var old2 := _old_layout(layered, plain)
