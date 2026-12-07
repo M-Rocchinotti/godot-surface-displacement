@@ -953,6 +953,15 @@ func test_layer_arrays() -> void:
 	# Unused layer slots get no slice: one extra layer, two slices.
 	var two := GADSMaterials.combine_layers([ground, rock])
 	check((two.get_shader_parameter("layer_albedo") as Texture2DArray).get_layers() == 2, "one extra layer: two slices")
+	# A layer defined at amount 0 (faded in at runtime) keeps its slice: raising layer_amount later
+	# samples its own maps, not another layer's through a clamped index.
+	var rock_albedo := rock.get_shader_parameter("albedo_texture") as Texture2D
+	var faded := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"albedo": ground.get_shader_parameter("albedo_texture")},
+		{"height_center": 0.0}, [{"albedo": rock_albedo, "amount": 0.0}])
+	faded.set_shader_parameter("layer_amount", PackedFloat32Array([1.0, 0.0, 0.0]))
+	var faded_arr := faded.get_shader_parameter("layer_albedo") as Texture2DArray
+	check(faded_arr.get_layers() == 2 and faded_arr.get_layer_data(1).get_data() == rock_albedo.get_image().get_data(),
+		"a layer at amount 0 keeps its slice, its own maps, for when its amount is raised")
 	await h.frames(2)
 
 
