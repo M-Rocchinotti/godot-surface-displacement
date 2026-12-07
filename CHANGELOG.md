@@ -161,8 +161,9 @@ Measured with the new `tests/perf_bench.gd` and `tests/benchmark.gd` on the GTX 
   its worker thread: the cliff demo's view-dependent refresh takes 1.7 ms of the main thread
   instead of 11.4 ms.
 - **`get_surface_height()` / `raycast_surface()`** sample cached arrays (no `get_pixel`, arrays or
-  Dictionary per sample, the deformation field found once per query): 49.6 -> 32.7 us a sample,
-  76 -> 45 ms for a 3.1 m ray (same results). What is left is GDScript arithmetic on 16 texels a sample.
+  Dictionary per sample, the deformation field found once per query): 49.6 -> 34.5 us a sample,
+  76 -> 47 ms for a 3.1 m ray (same results), thread-safe. What is left is GDScript arithmetic on
+  16 texels a sample.
 - **16-bit grey PNG heightmaps** are inflated and unfiltered by the engine's PNG loader: an
   8192 x 8192 map imports in 7.8 s instead of 78 s (R16 stays at 3.5 s).
 - **`GADSDeformationField`** moves its window in steps of 1/32 of its side (each move uploads the

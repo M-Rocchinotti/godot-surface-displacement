@@ -58,12 +58,19 @@ Median where repeated. `python tests/data/make_perf_fixtures.py` writes the 8k h
 | ... colour dab / its flush | 160.5 / 51.7 ms | 4.6 / 53.6 ms |
 | ... paint_layer dab | 14.1 ms | 15.7 ms |
 | Cliff demo: main-thread part of a view-dependent refresh | 11.4 ms | 1.7 ms |
-| Hills field: `get_surface_height()` | 49.6 us | 32.7 us (same checksum) |
-| Hills field: `raycast_surface()`, 3.1 m | 76.3 ms | 44.8 ms |
+| Hills field: `get_surface_height()` | 49.6 us | 34.5 us (thread-safe sampling; same checksum) |
+| Hills field: `raycast_surface()`, 3.1 m | 76.3 ms | 47.1 ms |
 | 8192^2 16-bit grey PNG (Paeth rows) import | 77.9 s | 7.8 s |
 | 8192^2 R16 import | 3.5 s | 3.2 s (unchanged code) |
 | Deformation field 1024^2 following a walker, per frame | 3.72 ms | 0.02 ms |
 | ... a frame with a footprint stamped | 3.63 ms | 3.63 ms |
+
+The two query rows are medians of three runs after ground sampling was made thread-safe (results
+in locals, the float cache taken under a mutex). Reading the cache reference without the mutex
+measured the same within noise (34.7 us, 47.6 ms) and is not safe: GDScript has no atomic
+reference swap, so a sample copying the reference while another thread replaces it can take a
+freed Array (it crashed under the logic tests' worker-thread check). The remaining cost is
+GDScript arithmetic on 16 texels a sample.
 
 Not changed: the flush after a splat or colour dab converts and uploads the whole map texture
 (Godot 4.7 has no partial texture upload for scripts: an ImageTexture's RenderingDevice texture
