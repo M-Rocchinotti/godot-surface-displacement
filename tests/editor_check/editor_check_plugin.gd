@@ -409,6 +409,20 @@ func _run() -> void:
 	_sd_plugin.sculpt_at(terrain, aim + Vector3(0, 20, 0), Vector3.DOWN)
 	_sd_plugin.end_sculpt_stroke()
 	_check(not terrain.is_hole(aim), "Fill Holes closes it (the brush finds the surface across the hole)")
+	# Audit #12: a stroke whose release happened outside the viewport ends at the next mouse event
+	# that shows the button up, as its own undo step.
+	GADSSculpt.tool_paint = -1
+	var before_stray := terrain.get_height(aim)
+	_sd_plugin.sculpt_at(terrain, aim + Vector3(0, 20, 0), Vector3.DOWN)
+	var up := InputEventMouseMotion.new()
+	up.button_mask = 0
+	_sd_plugin._end_released_stroke(up)
+	var ended: bool = _sd_plugin._stroke_node == null
+	ur.undo()
+	await _frames_wait(2)
+	_check(ended and absf(terrain.get_height(aim) - before_stray) < 1e-4, "a stroke released outside the viewport ends at the next event and undoes on its own")
+	ur.redo()
+	await _frames_wait(2)
 	GADSSculpt.terrain_radius = 2.0
 	GADSSculpt.tool_active = false
 	GADSSculpt.tool_node = null
@@ -424,16 +438,27 @@ func _run() -> void:
 	await _frames_wait(2)
 	_check(absf(generated_h - sculpted_h) > 1e-3 and absf(undone_h - sculpted_h) < 1e-4 and absf(terrain.get_height(aim) - generated_h) < 1e-4,
 		"Generate replaces the heights, undo and redo")
-	# Erode without the native library (the GDScript erosion, forced): on a worker thread while the
-	# button reads Eroding..., then one undoable action.
+	# Erode without the native library (the GDScript erosion, forced): the plugin runs it on a worker
+	# thread while the button reads Eroding... and the brushes leave the terrain alone; the inspector
+	# panel may go meanwhile (a selection change); the result is one undoable action.
 	var ter_panel = load("res://addons/gads/editor/gads_terrain_inspector.gd").ToolPanel.new()
 	ter_panel.terrain = terrain
 	ter_panel.edit_heights = _sd_plugin.edit_terrain_heights
+	ter_panel.erode = _sd_plugin.erode_terrain
+	ter_panel.is_eroding = _sd_plugin.is_eroding
 	EditorInterface.get_base_control().add_child(ter_panel)
 	await _frames_wait(1)
 	GADSProcedural.force_gdscript = true
 	var before_erode := terrain.get_height_image().get_data()
-	await ter_panel._on_erode()
+	ter_panel._on_erode()
+	await _frames_wait(1)
+	var busy_button: bool = ter_panel._erode_button.disabled and ter_panel._erode_button.text == "Eroding..."
+	GADSSculpt.tool_paint = -1
+	var dab_refused: bool = _sd_plugin._eroding == terrain and not _sd_plugin.sculpt_at(terrain, aim + Vector3(0, 20, 0), Vector3.DOWN)
+	ter_panel.queue_free() # the inspector goes; the erosion carries on in the plugin
+	var wait_start := Time.get_ticks_msec()
+	while _sd_plugin.is_eroding(terrain) and Time.get_ticks_msec() - wait_start < 60000:
+		await _frames_wait(1)
 	GADSProcedural.force_gdscript = false
 	var eroded := terrain.get_height_image().get_data()
 	ur.undo()
@@ -441,9 +466,9 @@ func _run() -> void:
 	var erode_undone := terrain.get_height_image().get_data() == before_erode
 	ur.redo()
 	await _frames_wait(2)
+	_check(busy_button and dab_refused, "while it erodes the button reads Eroding... and the brushes leave the terrain alone")
 	_check(eroded != before_erode and erode_undone and terrain.get_height_image().get_data() == eroded,
-		"Erode without the native library runs on a worker thread and is one undoable action")
-	ter_panel.queue_free()
+		"Erode without the native library runs on a worker thread, outlives the inspector and is one undoable action")
 	# A road (GADSTerrainPath3D's Apply to Terrain, the editor's undo).
 	var road := GADSTerrainPath3D.new()
 	road.name = "Road"
@@ -592,6 +617,49 @@ func _run() -> void:
 	_check(preset_ok and is_equal_approx(float(GADSMaterials.get_param(mat, "metallic_scale")), 0.0) and is_equal_approx(float(mat.get_shader_parameter("height_m")), 0.03)
 		and mat.shader == pom_shader, "Surface Preset > Metal Damage sets the displacement (8 mm for a 2 m repeat, metallic), undoable")
 	panel.queue_free()
+	# A layered material's main maps (slice 0 of its arrays, no shader parameters of their own) get
+	# slots in the panel; a change goes through GADSMaterials.set_texture, undoable.
+	var layered_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {}, {"height_m": 0.03}, [])
+	var lpanel = mat_tool.VariantPanel.new()
+	lpanel.target = layered_mat
+	lpanel.undo_redo = manager
+	EditorInterface.get_base_control().add_child(lpanel)
+	var red_img := Image.create(16, 16, false, Image.FORMAT_RGBA8)
+	red_img.fill(Color.RED)
+	red_img.generate_mipmaps()
+	var red := ImageTexture.create_from_image(red_img)
+	var l_history: UndoRedo = manager.get_history_undo_redo(manager.get_object_history_id(layered_mat))
+	var slice0 := func() -> Color: return (layered_mat.get_shader_parameter("layer_albedo") as Texture2DArray).get_layer_data(0).get_pixel(1, 1)
+	var slots: int = lpanel._maps.size()
+	lpanel.set_main_map("albedo_texture", red)
+	var set_ok: bool = GADSMaterials.get_texture(layered_mat, "albedo_texture") == red and slice0.call().is_equal_approx(Color.RED) 		and lpanel._maps["albedo_texture"].edited_resource == red
+	l_history.undo()
+	var undo_ok: bool = GADSMaterials.get_texture(layered_mat, "albedo_texture") == null and slice0.call().is_equal_approx(Color.WHITE)
+	l_history.redo()
+	_check(slots == 4 and set_ok and undo_ok and GADSMaterials.get_texture(layered_mat, "albedo_texture") == red and slice0.call().is_equal_approx(Color.RED),
+		"a layered material's inspector has main-map slots that set slice 0 of its arrays, undoable")
+	# A layered material saved before v1.1 (3-slice arrays, main maps as parameters) is upgraded before
+	# the slot's change is recorded, so undo keeps the upgraded layout and its main height map.
+	var old_h_img := Image.create(16, 16, false, Image.FORMAT_RF)
+	old_h_img.fill(Color(0.5, 0, 0))
+	var old_height := ImageTexture.create_from_image(old_h_img)
+	var old_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"height": old_height}, {"height_center": 0.0}, [])
+	old_mat.remove_meta(&"gads_layer_sources")
+	for channel: String in GADSMaterials.LAYER_CHANNELS:
+		var spec: Array = GADSMaterials.LAYER_CHANNELS[channel]
+		old_mat.set_shader_parameter("layer_" + channel, GADSMaterials.build_layer_array([null, null, null], spec[1], spec[2]))
+	old_mat.set_shader_parameter("height_texture", old_height)
+	var was_old := GADSMaterials.needs_layer_upgrade(old_mat)
+	lpanel.target = old_mat
+	lpanel.set_main_map("albedo_texture", red)
+	var o_history: UndoRedo = manager.get_history_undo_redo(manager.get_object_history_id(old_mat))
+	o_history.undo()
+	var undone_albedo := old_mat.get_shader_parameter("layer_albedo") as Texture2DArray
+	_check(was_old and undone_albedo != null and undone_albedo.get_layers() == GADSMaterials.LAYERED_LAYERS + 1
+		and not (old_mat.get_meta(&"gads_layer_sources", {}) as Dictionary).is_empty()
+		and GADSMaterials.get_texture(old_mat, "height_texture") != null and GADSMaterials.get_texture(old_mat, "albedo_texture") == null,
+		"a pre-1.1 layered material is upgraded before a main-map change, so undo keeps its main maps")
+	lpanel.queue_free()
 
 	# 18. Bake Selected VoxelGI (GADS Colours): the data saved next to the scene, undoable.
 	var gi := VoxelGI.new()

@@ -20,6 +20,7 @@ func _run() -> void:
 	test_deformation_field()
 	test_presets()
 	test_manager()
+	await test_prop_geometry_registration()
 	await test_settings_changes()
 	test_material_discovery()
 	test_validator()
@@ -41,6 +42,8 @@ func _run() -> void:
 	test_erosion()
 	test_silhouette_variants()
 	await test_scatter_parameter_sync()
+	await test_stream_cameras_per_manager()
+	await test_relief_collider_search()
 	print("\nlogic tests: %d passed, %d failed" % [_passed, _failed])
 	quit(1 if _failed > 0 else 0)
 
@@ -108,6 +111,34 @@ func test_deformation_field() -> void:
 	var params: Vector4 = GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS)
 	check(params == Vector4(-4, -4, 8, 0.3) and GADSGlobals.get_value(GADSGlobals.DEFORM) == f.get_texture(),
 			"the field publishes its texture, window and depth to the shaders")
+	# Audit #22: a corrupt or foreign state is refused and changes nothing.
+	var bad := state.duplicate()
+	bad["data"] = PackedFloat32Array([0.1, 0.2, 0.3])
+	var no_cell := state.duplicate()
+	no_cell.erase("cell")
+	check(not f.set_state(bad) and not f.set_state(no_cell) and absf(at.call(0.5, 0.5) - 0.07) < 0.002,
+			"set_state() refuses data of the wrong size or a missing cell, keeping the marks")
+	# Audit #16: a second field does not take the shader globals from the first (it warns, on purpose);
+	# make_active() hands them over; the owner leaving hands them to the field still in the tree.
+	var f2 := GADSDeformationField.new()
+	f2.size_m = 4.0
+	f2.resolution = 64
+	holder.add_child(f2)
+	for i in 3:
+		f._process(0.0)
+		f2._process(0.0)
+	check(f.is_active() and not f2.is_active() and GADSDeformationField.find_active(self) == f
+			and GADSGlobals.get_value(GADSGlobals.DEFORM) == f.get_texture()
+			and (GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) as Vector4).z == 8.0,
+			"with two fields the first keeps the shader globals every frame")
+	f2.make_active()
+	f._process(0.0)
+	check(f2.is_active() and not f.is_active() and (GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) as Vector4).z == 4.0,
+			"make_active() hands the globals to the other field, and they stay there")
+	holder.remove_child(f2)
+	f2.free()
+	check(f.is_active() and GADSGlobals.get_value(GADSGlobals.DEFORM) == f.get_texture(),
+			"the active field leaving the tree hands the globals to the one that stays")
 	holder.queue_free()
 
 
@@ -165,6 +196,7 @@ func test_variants() -> void:
 					ok = ok and code.contains("#define GADS_LAYERED") == layered
 	check(ok, "every layering x mapping x quality x depth variant exists, parses back and defines what its name says (%d loaded)" % count)
 	check(GADSMaterials.parse(null).is_empty() and not GADSMaterials.is_gads_material(StandardMaterial3D.new()), "other shaders and materials are not taken for GADS variants")
+	_check_sampler_budget()
 	var mat := GADSMaterials.create(GADSMaterials.Mapping.UV, {}, {"height_m": 0.02}, GADSMaterials.Quality.POM, true)
 	GADSMaterials.set_quality(mat, GADSMaterials.Quality.FLAT)
 	var flat_info := GADSMaterials.parse(mat.shader)
@@ -256,6 +288,74 @@ func test_manager() -> void:
 	check(GADSGlobals.get_value(GADSGlobals.WEATHER) == Vector4(0.25, 0.5, 0.75, 0.0), "set_weather() sets the weather global")
 	gads.set_weather(0.0, 0.0, 0.0)
 	scene.queue_free()
+
+
+## A GADSManager with prop_geometry off (the default) does not look at the meshes a game spawns:
+## no prop candidates, and no surface read back from the GPU for a PrimitiveMesh (a regression:
+## every BoxMesh / SphereMesh added cost a RenderingServer readback). Switched on later, it finds
+## the props already in the tree and those added after.
+func test_prop_geometry_registration() -> void:
+	print("
+== GADSManager prop geometry registration")
+	await process_frame
+	var scene := Node3D.new()
+	root.add_child(scene)
+	var gads := GADSManager.new()
+	scene.add_child(gads)
+	var height := Image.create(16, 16, false, Image.FORMAT_RF)
+	height.fill(Color(0.5, 0, 0))
+	var relief := func() -> Material:
+		return GADSMaterials.create(GADSMaterials.Mapping.UV, {"height": ImageTexture.create_from_image(height)},
+			{"height_m": 0.05}, GADSMaterials.Quality.POM)
+	var make := func(mesh: Mesh, mat: Material) -> MeshInstance3D:
+		var mi := MeshInstance3D.new()
+		mi.mesh = mesh
+		mi.material_override = mat
+		scene.add_child(mi)
+		return mi
+	var reads := GADSMeshBaker.rs_surface_reads
+	var plain := StandardMaterial3D.new()
+	var shapes: Array[Callable] = [BoxMesh.new, SphereMesh.new, QuadMesh.new, CylinderMesh.new]
+	for i in 200:
+		make.call(shapes[i % shapes.size()].call(), plain if i % 2 == 0 else null)
+	var early := make.call(BoxMesh.new(), relief.call()) as MeshInstance3D
+	check(not gads.prop_geometry and gads._props._candidates.is_empty() and GADSMeshBaker.rs_surface_reads == reads,
+		"prop_geometry off: 200 spawned primitive meshes and a relief prop are not looked at, nothing is read back from the GPU")
+	var immediate := ImmediateMesh.new()
+	immediate.surface_begin(Mesh.PRIMITIVE_TRIANGLES)
+	immediate.surface_add_vertex(Vector3.ZERO)
+	immediate.surface_add_vertex(Vector3.RIGHT)
+	immediate.surface_add_vertex(Vector3.UP)
+	immediate.surface_end()
+	var plain_immediate := MeshInstance3D.new()
+	plain_immediate.mesh = immediate
+	check(not GADSPropGeometry.is_candidate(plain_immediate) and GADSMeshBaker.rs_surface_reads == reads,
+		"is_candidate() rejects a mesh without a GADS material before checking its surfaces")
+	plain_immediate.free()
+	check(GADSMeshBaker.surface_primitive(SphereMesh.new(), 0) == Mesh.PRIMITIVE_TRIANGLES
+		and GADSMeshBaker.surface_primitive(PointMesh.new(), 0) == Mesh.PRIMITIVE_POINTS
+		and GADSMeshBaker.rs_surface_reads == reads,
+		"surface_primitive() answers a PrimitiveMesh without the RenderingServer")
+	GADSMeshBaker.surface_primitive(immediate, 0)
+	check(GADSMeshBaker.rs_surface_reads == reads + 1, "any other mesh type is still asked there (and counted)")
+	gads.prop_geometry = true
+	check(gads._props._candidates.size() == 1 and gads._props._candidates.has(early.get_instance_id()),
+		"switched on, it finds the relief prop already in the tree (and only it)")
+	var late := make.call(SphereMesh.new(), relief.call()) as MeshInstance3D
+	make.call(BoxMesh.new(), plain)
+	check(gads._props._candidates.size() == 2 and gads._props._candidates.has(late.get_instance_id()),
+		"and the relief props added while it is on")
+	gads.prop_geometry = false
+	# Audit #19: a candidate whose mesh is cleared later is dropped, not read every update.
+	var props := GADSPropGeometry.new()
+	props.consider(late)
+	var cam := Camera3D.new()
+	scene.add_child(cam)
+	late.mesh = null
+	props.update(cam)
+	check(not props._candidates.has(late.get_instance_id()), "a prop whose mesh was cleared is dropped (no error)")
+	scene.queue_free()
+	await process_frame
 
 
 ## Presets reach GADS materials wherever a scene draws them, not only on MeshInstance3D surfaces.
@@ -453,6 +553,38 @@ func test_validator() -> void:
 	check(not messages.contains("WithUV"), "a UV-mapped material on a mesh with UVs is not reported")
 	bad.queue_free()
 
+	# Layered materials: one saved before v1.1 is reported, and upgraded by Validate Setup's fix; a
+	# main map over the arrays' 2048 px is reported as downscaled.
+	var legacy := Node3D.new()
+	var old_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"height": height}, {"height_center": 0.0}, [])
+	old_mat.remove_meta(&"gads_layer_sources")
+	for channel: String in GADSMaterials.LAYER_CHANNELS:
+		var spec: Array = GADSMaterials.LAYER_CHANNELS[channel]
+		old_mat.set_shader_parameter("layer_" + channel, GADSMaterials.build_layer_array([null, null, null], spec[1], spec[2]))
+	old_mat.set_shader_parameter("height_texture", height)
+	var big_img := Image.create(4096, 8, true, Image.FORMAT_RGBA8)
+	var big_mat := GADSMaterials.create_layered(GADSMaterials.Mapping.WORLD, {"height": height, "albedo": ImageTexture.create_from_image(big_img)},
+			{"height_center": 0.0}, [])
+	for m: ShaderMaterial in [old_mat, big_mat]:
+		var host := MeshInstance3D.new()
+		host.mesh = PlaneMesh.new()
+		host.material_override = m
+		legacy.add_child(host)
+	# Not in the tree: a GADSManager there would upgrade the material as it enters.
+	var report := "
+".join(GADSValidator.validate(legacy).map(func(i: Dictionary) -> String: return i["message"]))
+	var still_old := GADSMaterials.needs_layer_upgrade(old_mat)
+	var fixed := GADSValidator.validate(legacy, true).filter(func(i: Dictionary) -> bool: return i.get("fixed", false))
+	check(report.contains("pre-1.1 layout") and still_old and fixed.size() == 1 and not GADSMaterials.needs_layer_upgrade(old_mat)
+			and GADSMaterials.get_texture(old_mat, "height_texture") == height
+			# The old slices it could read back are kept as layer sources, a slice each. Headless reads
+			# none back and no extra layer is active, so the arrays hold the main layer only.
+			and (old_mat.get_shader_parameter("layer_height") as Texture2DArray).get_layers() == 1,
+		"Validate Setup reports a pre-1.1 layered material and its fix upgrades it")
+	check(report.contains("main layer's albedo map is 4096x8") and report.count("downscaled") == 1,
+		"Validate Setup warns that a main map over 2048 px is downscaled into the layer arrays")
+	legacy.free()
+
 
 ## Edits to a Custom preset's settings resource apply without touching the node, and the local
 ## lights' self-shadow flag reaches the shaders only where self-shadowing is on.
@@ -622,6 +754,24 @@ func test_ground_bake_sampling() -> void:
 		beyond_ok = beyond_ok and absf(bake.sample_height(Vector2(bake.origin.x + 12.0, z)) - (0.1 * (n - 1) + 0.3 * tz)) < 1e-4
 	check(beyond_ok and absf(bake.sample_height(bake.origin + Vector2(20.0, 20.0)) - (0.1 * (n - 1) + 0.3 * (n - 1))) < 1e-4,
 			"beyond the bake the height continues its edge smoothly")
+	# Worker threads sample while the main thread writes a far texel and drops the cache: each sample
+	# reads one whole cache (lock-free), so the ramp where nothing is written stays exact.
+	var bad := [0, 0, 0, 0]
+	var task := WorkerThreadPool.add_group_task(func(w: int) -> void:
+		for k in 2000:
+			var p := Vector2(0.1 + 0.0002 * k, 3.3 + 0.1 * w)
+			var t := (p - bake.origin) / bake.texel_size - Vector2(0.5, 0.5)
+			if absf(bake.sample_height(p) - (0.1 * t.x + 0.3 * t.y)) > 1e-4:
+				bad[w] += 1, 4)
+	for k in 200:
+		bake.write(n - 1, n - 1, 1.0 + 0.001 * (k % 7), 0)
+		if k % 50 == 0:
+			bake.data_changed()
+	WorkerThreadPool.wait_for_group_task_completion(task)
+	bake.write(n - 1, n - 1, 1.0, 0)
+	var corner_c := bake.origin + (Vector2(n - 1, n - 1) + Vector2(0.5, 0.5)) * bake.texel_size
+	check(bad == [0, 0, 0, 0] and absf(bake.sample_height(corner_c) - 1.0) < 1e-3,
+			"sampling from worker threads during write() and data_changed() reads whole caches; write() keeps the cache in step")
 
 	# Steps are judged by slope, whatever the texel size: at 5 cm texels (limit 4 cm) and at 20 cm
 	# texels (limit 16 cm) a 30-degree slope stays ground and a 45-degree one does not. (A kerb
@@ -1206,6 +1356,13 @@ func _procedural_checks(label: String) -> void:
 			pit.set_pixel(x, y, Color(clampf(r * r, 0.0, 1.0), 0, 0))
 	var ao_pit := GADSProcedural.ao_image(pit, 0.1, Vector2.ONE, 0.2)
 	var curv_bump := GADSProcedural.curvature_image(GADSProcedural.height_image("craters", 64, {"count": 1, "scale": 1, "roughness": 0.0}), 3.0)
+	# Audit I12: scale and spot count are bounded before the generator runs (warnings expected).
+	var big := GADSProcedural._bounded_params("craters", 4096, {"scale": 64})
+	var huge := GADSProcedural._bounded_params("noise", 256, {"scale": 100000})
+	var small := GADSProcedural._bounded_params("craters", 512, {"scale": 4})
+	check(int(big.get("count", 0)) > 0 and int(big["count"]) * 4096.0 * 4096.0 <= GADSProcedural.MAX_SPOT_WORK
+			and float(huge["scale"]) == GADSProcedural.MAX_SCALE and not small.has("count"),
+			"craters on a large map get a bounded spot count, a huge scale is capped, defaults stay (count %s)" % big.get("count"))
 	check(ao_flat.count(1.0) == ao_flat.size() and ao_pit.get_pixel(16, 16).r < 0.8 and ao_pit.get_pixel(0, 0).r > ao_pit.get_pixel(16, 16).r,
 		"occlusion is 1 on flat ground and lower in a pit (%.2f)" % ao_pit.get_pixel(16, 16).r)
 	var curv := curv_bump.get_data().to_float32_array()
@@ -1481,3 +1638,89 @@ func test_sculpt_brush() -> void:
 	GADSSculpt.dab(hill, Vector2(0.5, 0.5), 0.2, GADSSculpt.Mode.RAISE, 0.02)
 	GADSSculpt.dab(hill, Vector2(0.5, 0.5), 0.2, GADSSculpt.Mode.FLATTEN, 1.0, 0.005)
 	check(absf(hill.get_pixel(32, 32).r - 0.005) < 1e-4, "flatten levels to a height (%.4f)" % hill.get_pixel(32, 32).r)
+
+
+## WebGL2 guarantees 16 fragment texture units, and the Compatibility renderer's own fragment
+## samplers (sky radiance, directional shadow, reflection probes, area-light LUTs) share them.
+## Stage 1c folded the layered material's main maps into its layer arrays (slice 0), so a layered
+## variant declares at most 8 samplers of its own -- the field (browser-verified) declares 7. The
+## UV variants also declare vector_displacement_texture, which only the CPU bake reads: no shader
+## code samples it, so the GLSL linker drops it (checked here on the source).
+func _check_sampler_budget() -> void:
+	var worst := {}
+	var ok := true
+	for layered in [false, true]:
+		for m in GADSMaterials.Mapping.values():
+			for q in GADSMaterials.Quality.values():
+				var shader := GADSMaterials.get_shader(m, q, false, layered)
+				var names: Array[String] = []
+				for u: Dictionary in shader.get_shader_uniform_list(true):
+					if u["type"] == TYPE_OBJECT and u["name"] != "vector_displacement_texture":
+						names.append(u["name"])
+				var key := "layered" if layered else "single"
+				worst[key] = maxi(int(worst.get(key, 0)), names.size())
+				if layered:
+					ok = ok and names.size() <= 8
+					for main in ["albedo_texture", "normal_texture", "orm_texture", "height_texture"]:
+						ok = ok and not names.has(main)
+	print("  own fragment samplers: single-layer variants %d, layered variants %d (limit 8)" % [worst["single"], worst["layered"]])
+	check(ok, "every layered variant declares at most 8 samplers of its own and none for the main maps (%d)" % worst["layered"])
+	var mentions := 0
+	for path in ["res://addons/gads/render/shaders/gads_core.gdshaderinc", "res://addons/gads/render/shaders/gads_surface.gdshaderinc"]:
+		mentions += FileAccess.get_file_as_string(path).count("vector_displacement_texture")
+	check(mentions == 1, "vector_displacement_texture is declared once and never sampled by the shaders (bake only)")
+
+
+## Two GADSManagers with cameras of their own: one leaving the tree keeps the other's stream
+## cameras, and coming back (re-parented) registers its own again.
+func test_stream_cameras_per_manager() -> void:
+	var holder := Node.new()
+	root.add_child(holder)
+	var c1 := Camera3D.new()
+	var c2 := Camera3D.new()
+	holder.add_child(c1)
+	holder.add_child(c2)
+	var m1 := GADSManager.new()
+	var m2 := GADSManager.new()
+	holder.add_child(m1)
+	holder.add_child(m2)
+	await process_frame
+	m1.add_camera(c1, false)
+	m2.add_camera(c2, false)
+	var both := GADSManager.get_stream_cameras()
+	holder.remove_child(m2)
+	var after_exit := GADSManager.get_stream_cameras()
+	holder.add_child(m2)
+	await process_frame # the re-entry applies its cameras deferred
+	var after_enter := GADSManager.get_stream_cameras()
+	check(both.has(c1) and both.has(c2) and after_exit == ([c1] as Array[Camera3D]) and after_enter.has(c1) and after_enter.has(c2),
+		"stream cameras are kept per manager: one leaving keeps the other's, re-entering restores its own")
+	holder.queue_free()
+	await process_frame
+	check(GADSManager.get_stream_cameras().is_empty(), "with the managers gone there are none")
+
+
+## Audit #21: a GADSReliefCollider3D without a source searches the scene at most every
+## SEARCH_INTERVAL, not every physics tick, and finds a source added later.
+func test_relief_collider_search() -> void:
+	print("
+== relief collider source search")
+	var scene := Node3D.new()
+	root.add_child(scene)
+	var target := Node3D.new()
+	scene.add_child(target)
+	var collider := GADSReliefCollider3D.new()
+	scene.add_child(collider)
+	collider.target = collider.get_path_to(target)
+	await physics_frame
+	await physics_frame
+	check(collider._source_node == null and collider._search_wait > 0.0, "with no source it waits before searching the scene again")
+	var field := GADSDisplacementField3D.new()
+	field.bake_on_ready = false
+	scene.add_child(field)
+	var start := Time.get_ticks_msec()
+	while collider._source_node == null and Time.get_ticks_msec() - start < 3000:
+		await physics_frame
+	check(collider._source_node == field, "a source added later is found on a later search")
+	scene.queue_free()
+	await process_frame

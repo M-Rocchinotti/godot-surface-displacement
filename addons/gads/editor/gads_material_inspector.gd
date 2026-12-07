@@ -4,7 +4,11 @@ extends EditorInspectorPlugin
 ## (flat, parallax, parallax with self-shadowing), the depth write and silhouette parallax. Each is
 ## one undoable change of the variant (the shader) the material uses; its parameters stay. The
 ## Surface Preset menu sets the displacement of a kind of surface ([GADSSurfacePresets]),
-## undoably, keeping the textures and mapping.
+## undoably, keeping the textures and mapping. A layered material also gets slots for its main
+## layer's four maps (albedo, normal, ORM, height): the layered variant keeps them in slice 0 of its
+## texture arrays rather than as shader parameters of their own, so Godot's own inspector has no
+## slots for them. Each change goes through [method GADSMaterials.set_texture], undoable. A layered
+## material in the pre-1.1 layout is upgraded when it is inspected.
 
 const QUALITY_LABELS := ["Flat (normal map)", "Parallax", "Parallax + self-shadow"]
 const MAPPING_LABELS := ["UV", "World", "Triplanar"]
@@ -17,6 +21,7 @@ func _can_handle(object: Object) -> bool:
 
 
 func _parse_begin(object: Object) -> void:
+	GADSMaterials.upgrade_layered(object as ShaderMaterial)
 	var panel := VariantPanel.new()
 	panel.target = object as ShaderMaterial
 	panel.undo_redo = undo_redo
@@ -29,6 +34,8 @@ class VariantPanel extends VBoxContainer:
 	var _quality: OptionButton
 	var _depth: CheckBox
 	var _silhouette: CheckBox
+	## Main-layer map parameter -> its EditorResourcePicker (layered materials only).
+	var _maps := {}
 
 	func _ready() -> void:
 		var info := GADSMaterials.parse(target.shader)
@@ -64,7 +71,30 @@ class VariantPanel extends VBoxContainer:
 				apply_preset(GADSSurfacePresets.ids()[i - 1])
 			preset.select(0))
 		row.add_child(preset)
+		if info["layered"]:
+			_add_main_maps()
 		_refresh()
+
+	## Slots for the main layer's maps of a layered material (the variant declares no parameters
+	## for them, see GADSMaterials.get_texture / set_texture).
+	func _add_main_maps() -> void:
+		var heading := Label.new()
+		heading.text = "Main layer maps (slice 0 of the layer arrays)"
+		add_child(heading)
+		for channel: String in GADSMaterials.LAYER_CHANNELS:
+			var param: String = GADSMaterials.LAYER_CHANNELS[channel][0]
+			var row := HBoxContainer.new()
+			var label := Label.new()
+			label.text = param.capitalize()
+			label.custom_minimum_size.x = 120
+			row.add_child(label)
+			var picker := EditorResourcePicker.new()
+			picker.base_type = "Texture2D"
+			picker.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			picker.resource_changed.connect(func(res: Resource) -> void: set_main_map(param, res as Texture2D))
+			row.add_child(picker)
+			add_child(row)
+			_maps[param] = picker
 
 	func _refresh() -> void:
 		var info := GADSMaterials.parse(target.shader)
@@ -73,6 +103,39 @@ class VariantPanel extends VBoxContainer:
 		_quality.select(info["quality"])
 		_depth.set_pressed_no_signal(info["depth_write"] or bool(target.get_meta(&"gads_depth_write", false)))
 		_silhouette.set_pressed_no_signal(info["silhouette"] or bool(target.get_meta(&"gads_silhouette", false)))
+		for param: String in _maps:
+			(_maps[param] as EditorResourcePicker).edited_resource = GADSMaterials.get_texture(target, param)
+
+	## Sets the main layer's [param param] map ("albedo_texture", "normal_texture", "orm_texture",
+	## "height_texture") of a layered target to [param texture], rebuilding that layer array
+	## (undoable).
+	func set_main_map(param: String, texture: Texture2D) -> void:
+		var channel := ""
+		for c: String in GADSMaterials.LAYER_CHANNELS:
+			if GADSMaterials.LAYER_CHANNELS[c][0] == param:
+				channel = c
+		if channel.is_empty():
+			return
+		# A pre-1.1 layered material first (not part of the undo): the "before" state must already be
+		# in the current layout, so undo never puts empty sources over its old 3-slice arrays.
+		GADSMaterials.upgrade_layered(target)
+		var before := _map_state(channel, param)
+		GADSMaterials.set_texture(target, param, texture)
+		var after := _map_state(channel, param)
+		if undo_redo != null:
+			undo_redo.create_action("Set GADS Main Layer Map", UndoRedo.MERGE_DISABLE, target)
+			undo_redo.add_do_method(target, "set_shader_parameter", "layer_" + channel, after[0])
+			undo_redo.add_do_method(target, "set_meta", &"gads_layer_sources", after[1])
+			undo_redo.add_do_method(target, "set_shader_parameter", param, after[2])
+			undo_redo.add_undo_method(target, "set_shader_parameter", "layer_" + channel, before[0])
+			undo_redo.add_undo_method(target, "set_meta", &"gads_layer_sources", before[1])
+			undo_redo.add_undo_method(target, "set_shader_parameter", param, before[2])
+			undo_redo.commit_action(false)
+		_refresh()
+
+	## What a main-map change touches: the channel's layer array, the layer sources, the parameter.
+	func _map_state(channel: String, param: String) -> Array:
+		return [target.get_shader_parameter("layer_" + channel), target.get_meta(&"gads_layer_sources", {}), target.get_shader_parameter(param)]
 
 	## Switches the target to [param quality] (undoable).
 	func set_quality(quality: GADSMaterials.Quality) -> void:

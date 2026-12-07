@@ -67,6 +67,9 @@ var quality: int:
 
 func _init(target: GeometryInstance3D) -> void:
 	node = target
+	# A layered material saved before v1.1 carries its main maps outside its texture arrays.
+	if node != null:
+		GADSMaterials.upgrade_layered_of(node)
 
 
 ## The node's GADS materials (override, surface materials, overlay).
@@ -99,6 +102,6 @@ func get_material_depth() -> float:
 ## node that uses them.
 func set_height_texture(texture: Texture2D, depth_m := -1.0) -> void:
 	for m in get_materials():
-		m.set_shader_parameter("height_texture", texture)
+		GADSMaterials.set_texture(m, "height_texture", texture)
 		if depth_m >= 0.0:
 			m.set_shader_parameter("height_m", depth_m)

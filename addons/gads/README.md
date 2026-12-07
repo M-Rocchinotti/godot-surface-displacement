@@ -25,12 +25,14 @@ scattered stones, cobblestones as real stones, brick walls with deep joints.
 - **GADSTerrain3D**: a heightmap terrain with chunk LODs by screen-space error, up to three
   height-blended GADS layers (splat map or slope / height rules), HeightMapShape3D collision and
   the near-camera displacement field on its own ground data; sculpt and paint it in the viewport
-  (undoable) or from scripts at runtime; roads along curves (GADSTerrainPath3D); generate
+  (undoable) or from scripts at runtime — heights, layers, holes and a per-texel surface colour tint
+  and wetness (`paint_colour` / `paint_wetness`); roads along curves (GADSTerrainPath3D); generate
   landscapes, erode them (hydraulic and thermal erosion), cut holes (cave and tunnel
-  entrances) and export the heights as EXR. **GADSReliefCollider3D** puts characters' feet on
+  entrances) and export the heights as EXR. Large worlds stream from per-region files, which carry
+  the painted height, layers, holes, colour and wetness. **GADSReliefCollider3D** puts characters' feet on
   the relief instead of the smooth ground collision.
 - **GADSManager** node: Low / Medium / High / Ultra presets (measured on a GTX 1080 at
-  1080p: 0.47 / 1.15 / 1.58 / 2.86 ms added; near-camera geometry and pebbles only at Ultra),
+  1080p: 0.84 / 1.89 / 2.14 / 4.54 ms added, over their 0.5 / 1.2 / 2.0 / 3.0 ms budgets; near-camera geometry and pebbles only at Ultra),
   feature switches, adaptive quality against a frame-time target, a shared runtime triangle
   budget, weather (rain, snow, puddles); `GADS.set_quality()` for a game's settings menu and
   `GADS.surface(node)` for one node's relief in metres.

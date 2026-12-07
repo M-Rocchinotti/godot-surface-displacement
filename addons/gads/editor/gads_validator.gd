@@ -2,10 +2,14 @@
 class_name GADSValidator
 extends RefCounted
 ## Checks a scene for the setup mistakes that break or weaken GADS. Each issue is
-## {"level": "error" | "warning" | "info", "message": String}.
+## {"level": "error" | "warning" | "info", "message": String} (with "fixed": true when
+## [method validate] repaired it).
 
 
-static func validate(root: Node) -> Array:
+## The issues of the scene under [param root]. With [param fix] it also repairs what it can: a
+## layered material in the pre-1.1 layout is upgraded ([method GADSMaterials.upgrade_layered]) and,
+## when it is a file of its own, saved.
+static func validate(root: Node, fix := false) -> Array:
 	var issues := []
 	for name: StringName in GADSGlobals.definitions():
 		if not ProjectSettings.has_setting("shader_globals/" + String(name)):
@@ -32,7 +36,7 @@ static func validate(root: Node) -> Array:
 			if seen.has(m) or not GADSMaterials.is_gads_material(m):
 				continue
 			seen[m] = true
-			issues.append_array(_check_material(m as ShaderMaterial, node))
+			issues.append_array(_check_material(m as ShaderMaterial, node, fix))
 		if node is MeshInstance3D:
 			issues.append_array(_check_mesh_attributes(node as MeshInstance3D))
 	for node in root.find_children("*", "GADSDisplacementField3D", true, false):
@@ -88,11 +92,32 @@ static func _issue(level: String, message: String) -> Dictionary:
 	return {"level": level, "message": message}
 
 
-static func _check_material(m: ShaderMaterial, node: Node) -> Array:
+static func _check_material(m: ShaderMaterial, node: Node, fix := false) -> Array:
 	var issues := []
 	var label := "%s on %s" % [m.resource_name if not m.resource_name.is_empty() else "GADS material", node.name]
 	var info := GADSMaterials.parse(m.shader)
-	var height := m.get_shader_parameter("height_texture") as Texture2D
+	if GADSMaterials.needs_layer_upgrade(m):
+		if fix:
+			GADSMaterials.upgrade_layered(m)
+			var file := m.resource_path if not m.resource_path.is_empty() and not m.resource_path.contains("::") else ""
+			var saved := not file.is_empty() and ResourceSaver.save(m, file) == OK
+			var issue := _issue("info", "%s: layered material in the pre-1.1 layout (main maps outside its texture arrays) upgraded%s." % [label,
+				" and saved to %s" % file if saved else "; save the scene to keep it"])
+			issue["fixed"] = true
+			issues.append(issue)
+		else:
+			issues.append(_issue("warning", "%s: layered material in the pre-1.1 layout (main maps outside its texture arrays). It is upgraded when used; run GADS: Validate Setup in the editor to upgrade and save it." % label))
+	if info.get("layered", false):
+		var sources: Dictionary = m.get_meta(&"gads_layer_sources", {})
+		for channel: String in GADSMaterials.LAYER_CHANNELS:
+			var list: Array = sources.get(channel, [])
+			for i in list.size():
+				var tex := list[i] as Texture2D
+				if tex != null and maxi(tex.get_width(), tex.get_height()) > GADSMaterials.LAYER_ARRAY_MAX_SIZE:
+					issues.append(_issue("warning", "%s: the %s %s map is %dx%d; a layered material's texture arrays are at most %d px, so it is downscaled into them (mips regenerated). Use maps of %d px or less." % [
+						label, "main layer's" if i == 0 else "layer %d's" % i, channel, tex.get_width(), tex.get_height(),
+						GADSMaterials.LAYER_ARRAY_MAX_SIZE, GADSMaterials.LAYER_ARRAY_MAX_SIZE]))
+	var height := GADSMaterials.get_texture(m, "height_texture")
 	var vector := m.get_shader_parameter("vector_displacement_texture") as Texture2D if info.get("mapping", -1) == GADSMaterials.Mapping.UV else null
 	var vector_on := vector != null and float(GADSMaterials.get_param(m, "vector_displacement_m")) > 0.0
 	if vector_on:
@@ -123,7 +148,7 @@ static func _check_material(m: ShaderMaterial, node: Node) -> Array:
 	if float(GADSMaterials.get_param(m, "detail_height_m")) > 0.0 and m.get_shader_parameter("detail_height_texture") == null:
 		issues.append(_issue("warning", "%s: detail_height_m is set but there is no detail_height_texture; the relief is only lowered by half of it." % label))
 	for key in ["albedo_texture", "normal_texture", "orm_texture", "detail_height_texture", "detail_normal_texture"]:
-		var tex := m.get_shader_parameter(key) as Texture2D
+		var tex := GADSMaterials.get_texture(m, key)
 		if tex != null and tex.get_image() != null and not tex.get_image().has_mipmaps():
 			issues.append(_issue("warning", "%s: %s has no mipmaps." % [label, key]))
 	if info.get("depth_write", false) or m.get_meta(&"gads_depth_write", false):
@@ -165,10 +190,10 @@ static func _vertex_colour_reads(m: ShaderMaterial, layered: bool) -> Array:
 		if ch > 0 and ch <= 4:
 			reads.append("%s (%s)" % [CHANNELS[ch - 1], key])
 	if layered:
-		for k in [1, 2]:
-			var ch := int(GADSMaterials.get_param(m, "layer%d_mask_channel" % k))
-			if ch >= 0 and ch < 4 and float(GADSMaterials.get_param(m, "layer%d_amount" % k)) > 0.0:
-				reads.append("%s (layer %d)" % [CHANNELS[ch], k])
+		for i in GADSMaterials.LAYERED_LAYERS:
+			var ch := int(GADSMaterials.get_layer_param(m, "mask_channel", i))
+			if ch >= 0 and ch < 4 and float(GADSMaterials.get_layer_param(m, "amount", i)) > 0.0:
+				reads.append("%s (layer %d)" % [CHANNELS[ch], i + 1])
 	return reads
 
 

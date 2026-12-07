@@ -55,6 +55,9 @@ var _heights := PackedFloat32Array()
 var _cell := Vector2i(1 << 30, 1 << 30)
 var _source_node: Node
 var _since_refresh := 0.0
+var _search_wait := 0.0 # seconds until the scene may be searched again for a source
+## How often (s) the whole scene is searched for a source while none is found.
+const SEARCH_INTERVAL := 0.5
 
 
 func _ready() -> void:
@@ -192,6 +195,11 @@ func _find_source() -> Node:
 	if not source.is_empty():
 		_source_node = get_node_or_null(source)
 	else:
+		# Searching the whole tree is costly: at most every SEARCH_INTERVAL while none is found.
+		if _search_wait > 0.0:
+			_search_wait -= get_physics_process_delta_time()
+			return null
+		_search_wait = SEARCH_INTERVAL
 		var root := get_tree().root
 		var found := root.find_children("*", "GADSTerrain3D", true, false)
 		if found.is_empty():

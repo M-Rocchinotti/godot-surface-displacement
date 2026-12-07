@@ -16,7 +16,9 @@ extends Node3D
 ## recovery costs nothing per frame. [method get_state] / [method set_state] and
 ## [method save_to] / [method load_from] keep deformation across sessions.
 ##
-## One field drives the shader globals at a time (the last one that entered the tree).
+## One field drives the shader globals at a time: the first one that entered the tree (another one
+## warns and stays inactive -- its marks are kept but not drawn) until it leaves the tree, when the
+## next one takes over, or until [method make_active] hands them to another field.
 
 enum Combine {
 	DEEPEN, ## The deeper of what is there and the stamp (snow: stepping twice does not dig).
@@ -43,6 +45,9 @@ enum Combine {
 ## The node the window centres on; empty = this node.
 @export var follow: NodePath
 
+## The window moves once the followed node is 1 / WINDOW_STEP of its side from where it last moved.
+const WINDOW_STEP := 32
+
 var _data := PackedFloat32Array() # per texel: depth when stamped, stamp time
 var _image: Image
 var _texture: ImageTexture
@@ -56,11 +61,23 @@ func _enter_tree() -> void:
 	_ensure_ready()
 	_update_window()
 	_upload()
-	_publish()
+	var current := find_active(get_tree())
+	if current == null or current == self:
+		_publish()
+	else:
+		push_warning("GADS: %s: another GADSDeformationField (%s) already drives the shader globals; this one stays inactive (its marks are not drawn) until that one leaves the tree or make_active() is called." % [name, current.name])
 
 
 func _exit_tree() -> void:
-	if GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) is Vector4 and _owns_globals():
+	if not _owns_globals():
+		return
+	# Hand the globals to another field still in the tree, else clear the window.
+	for node in get_tree().get_nodes_in_group(&"gads_deformation"):
+		var f := node as GADSDeformationField
+		if f != null and f != self and f.is_inside_tree() and f._texture != null:
+			f.make_active()
+			return
+	if GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) is Vector4:
 		GADSGlobals.set_value(GADSGlobals.DEFORM_PARAMS, Vector4(0, 0, 1, 0))
 
 
@@ -69,17 +86,42 @@ func _process(delta: float) -> void:
 	_update_window()
 	if _dirty:
 		_upload()
+	if _owns_globals():
+		_publish()
+
+
+## Makes this field the one the GADS shaders draw (it must be in the tree), taking the globals from
+## whichever field had them.
+func make_active() -> void:
+	if not is_inside_tree():
+		return
+	_ensure_ready()
+	_update_window()
+	_upload()
 	_publish()
 
 
-## The deformation field whose marks the GADS shaders draw (the last one that entered the tree),
-## or null.
+## Whether this field drives the shader globals (see [method find_active]).
+func is_active() -> bool:
+	return _owns_globals()
+
+
+## The deformation field whose marks the GADS shaders draw (the first one that entered the tree,
+## or the one [method make_active] chose), or null.
 static func find_active(tree: SceneTree) -> GADSDeformationField:
+	# The last answer while it still holds (no group array a query): gameplay asks per sample.
+	var last := _last_active.get_ref() as GADSDeformationField if _last_active != null else null
+	if last != null and last.is_inside_tree() and last.get_tree() == tree and last._owns_globals():
+		return last
 	for node in tree.get_nodes_in_group(&"gads_deformation"):
 		var f := node as GADSDeformationField
 		if f._owns_globals():
+			_last_active = weakref(f)
 			return f
 	return null
+
+
+static var _last_active: WeakRef
 
 
 ## Metres per texel.
@@ -186,14 +228,19 @@ func get_state() -> Dictionary:
 	return {"resolution": resolution, "size_m": size_m, "cell": _cell, "time": _time, "data": _data.duplicate()}
 
 
-## Restores marks from [method get_state] (same resolution and size; else nothing happens and
-## false is returned).
+## Restores marks from [method get_state] (same resolution and size, and well-formed data; else
+## nothing happens and false is returned).
 func set_state(state: Dictionary) -> bool:
 	if int(state.get("resolution", -1)) != resolution or not is_equal_approx(float(state.get("size_m", -1.0)), size_m):
 		return false
-	_data = (state["data"] as PackedFloat32Array).duplicate()
+	# A corrupt or foreign save: the data must be two floats a texel, the cell and time well typed.
+	var data: Variant = state.get("data")
+	if not data is PackedFloat32Array or (data as PackedFloat32Array).size() != resolution * resolution * 2 \
+			or not state.get("cell") is Vector2i or not (state.get("time") is float or state.get("time") is int):
+		return false
+	_data = (data as PackedFloat32Array).duplicate()
 	_cell = state["cell"]
-	_time = state["time"]
+	_time = float(state["time"])
 	_dirty = true
 	if is_inside_tree():
 		_update_window()
@@ -220,6 +267,7 @@ func load_from(path: String) -> Error:
 # --- Internals ---------------------------------------------------------------------------------
 
 func _rebuild() -> void:
+	var was_active := _owns_globals() # a new texture would otherwise drop the globals
 	_data = PackedFloat32Array()
 	_data.resize(resolution * resolution * 2)
 	_image = Image.create_empty(resolution, resolution, false, Image.FORMAT_RGF)
@@ -229,7 +277,8 @@ func _rebuild() -> void:
 	if is_inside_tree():
 		_update_window()
 		_upload()
-		_publish()
+		if was_active or find_active(get_tree()) == null:
+			_publish()
 
 
 func _index(world_cell: Vector2i) -> int:
@@ -251,6 +300,12 @@ func _update_window() -> void:
 	var t := get_texel_size()
 	var cell := Vector2i(floori(center.x / t) - resolution / 2, floori(center.z / t) - resolution / 2)
 	if cell == _cell:
+		return
+	# The window moves in steps of WINDOW_STEP of its side, not per texel: each move uploads the
+	# texture again (2 MB at 512^2), which per texel was nearly every frame while walking. The
+	# addressing is toroidal, so marks stay put; the followed node stays within a step of the centre.
+	var step := maxi(resolution / WINDOW_STEP, 1)
+	if _cell.x != 1 << 30 and absi(cell.x - _cell.x) < step and absi(cell.y - _cell.y) < step:
 		return
 	var old := _cell
 	_cell = cell
@@ -326,5 +381,10 @@ func _publish() -> void:
 	if not _owns_globals():
 		GADSGlobals.set_value(GADSGlobals.DEFORM, _texture)
 	var origin := get_window_rect().position
-	GADSGlobals.set_value(GADSGlobals.DEFORM_PARAMS, Vector4(origin.x, origin.y, size_m, max_depth))
-	GADSGlobals.set_value(GADSGlobals.DEFORM_TIME, Vector4(_time, recovery_rate, 0, 0))
+	# Only what changed (a global's set reaches every material using it).
+	var params := Vector4(origin.x, origin.y, size_m, max_depth)
+	if GADSGlobals.get_value(GADSGlobals.DEFORM_PARAMS) != params:
+		GADSGlobals.set_value(GADSGlobals.DEFORM_PARAMS, params)
+	var time := Vector4(_time, recovery_rate, 0, 0)
+	if GADSGlobals.get_value(GADSGlobals.DEFORM_TIME) != time:
+		GADSGlobals.set_value(GADSGlobals.DEFORM_TIME, time)

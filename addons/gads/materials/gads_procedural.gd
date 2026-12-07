@@ -94,7 +94,35 @@ static func params_of(kind: String, params := {}) -> Dictionary:
 ## [param kind] with [param params] (see [constant PRESETS]); null when the kind is unknown or the
 ## native library is missing.
 static func height_image(kind: String, size := 512, params := {}) -> Image:
-	return _gen(&"generate", [kind, size, params_of(kind, params)])
+	return _gen(&"generate", [kind, size, _bounded_params(kind, size, params_of(kind, params))])
+
+
+## The largest [code]scale[/code] (features per tile): beyond it the generators' cell arrays grow
+## past reason and (scale^2) overflows a 32-bit int.
+const MAX_SCALE := 1024.0
+## Spot kinds (craters, ripples) test every spot at every texel: at most this many texel-spot pairs
+## (about a few seconds natively), so a large map with many spots does not effectively hang.
+const MAX_SPOT_WORK := 2.0e9
+
+
+## [param p] with [code]scale[/code] and [code]count[/code] kept within what the generators can do
+## ([constant MAX_SCALE], [constant MAX_SPOT_WORK]); a warning says what was reduced.
+static func _bounded_params(kind: String, size: int, p: Dictionary) -> Dictionary:
+	var out := p.duplicate()
+	var scale := float(out.get("scale", 1.0))
+	if is_nan(scale) or scale > MAX_SCALE:
+		push_warning("GADS: procedural %s: scale %s is above %d; using %d." % [kind, scale, MAX_SCALE, MAX_SCALE])
+		scale = MAX_SCALE
+		out["scale"] = scale
+	if kind == "craters" or kind == "ripples":
+		var cells := maxi(1, roundi(maxf(scale, 1.0)))
+		var count := int(out.get("count", 0))
+		var spots := count if count > 0 else (cells if kind == "ripples" else cells * cells / 2 + 1)
+		var limit := maxi(1, int(MAX_SPOT_WORK / maxf(float(size) * float(size), 1.0)))
+		if spots > limit:
+			push_warning("GADS: procedural %s: %d spots on a %d px map is too slow; using %d." % [kind, spots, size, limit])
+			out["count"] = limit
+	return out
 
 
 ## [method height_image] as a texture for a GADS material: half floats with mipmaps.

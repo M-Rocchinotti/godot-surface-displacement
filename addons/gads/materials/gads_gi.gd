@@ -16,7 +16,7 @@ extends RefCounted
 static func proxy_material(material: ShaderMaterial, tint := Color.WHITE) -> StandardMaterial3D:
 	var proxy := StandardMaterial3D.new()
 	var colour := Color.WHITE
-	var tex := material.get_shader_parameter("albedo_texture") as Texture2D
+	var tex := GADSMaterials.get_texture(material, "albedo_texture")
 	if tex != null:
 		colour = average_colour(tex)
 	colour *= GADSMaterials.get_param(material, "albedo_tint") as Color

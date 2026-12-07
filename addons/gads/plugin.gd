@@ -42,6 +42,8 @@ const LIVE_INTERVAL := 0.5
 
 var _mesh_inspector: EditorInspectorPlugin
 var _terrain_inspector: EditorInspectorPlugin
+var _eroding: GADSTerrain3D # a GDScript erosion runs for it on a worker thread (see erode_terrain)
+var _erode_task := -1
 var _paint_inspector: EditorInspectorPlugin
 var _material_inspector: EditorInspectorPlugin
 var _stroke_node: Node3D # the node of the stroke in progress (null: none)
@@ -103,6 +105,8 @@ func _enter_tree() -> void:
 	add_inspector_plugin(_material_inspector)
 	_terrain_inspector = TerrainInspector.new()
 	_terrain_inspector.edit_heights = edit_terrain_heights
+	_terrain_inspector.erode = erode_terrain
+	_terrain_inspector.is_eroding = is_eroding
 	add_inspector_plugin(_terrain_inspector)
 	_profiler_panel = ProfilerPanel.new()
 	_profiler_panel.undo_redo = get_undo_redo()
@@ -128,6 +132,11 @@ func _enter_tree() -> void:
 
 
 func _exit_tree() -> void:
+	if _erode_task >= 0:
+		WorkerThreadPool.wait_for_task_completion(_erode_task) # its result is dropped
+		_erode_task = -1
+	GADSTerrainEdit.set_locked(_eroding, false)
+	_eroding = null
 	for item in MENUS:
 		remove_tool_menu_item(item)
 	var fs := EditorInterface.get_resource_filesystem()
@@ -879,12 +888,15 @@ func _forward_3d_gui_input(camera: Camera3D, event: InputEvent) -> int:
 			_brush = {}
 			update_overlays()
 		return EditorPlugin.AFTER_GUI_INPUT_PASS
+	_end_released_stroke(event)
 	var mouse := event as InputEventMouse
 	if mouse != null:
 		_update_brush(node, camera, mouse.position)
 	var button := event as InputEventMouseButton
 	if button != null and button.button_index == MOUSE_BUTTON_LEFT:
 		if button.pressed:
+			if _stroke_node != null:
+				end_sculpt_stroke() # its release was missed: a new press starts a new stroke
 			if sculpt_at(node, camera.project_ray_origin(button.position), camera.project_ray_normal(button.position)):
 				return EditorPlugin.AFTER_GUI_INPUT_STOP
 			return EditorPlugin.AFTER_GUI_INPUT_PASS
@@ -896,6 +908,19 @@ func _forward_3d_gui_input(camera: Camera3D, event: InputEvent) -> int:
 		sculpt_at(node, camera.project_ray_origin(motion.position), camera.project_ray_normal(motion.position))
 		return EditorPlugin.AFTER_GUI_INPUT_STOP
 	return EditorPlugin.AFTER_GUI_INPUT_PASS
+
+
+## Ends a stroke whose left-button release happened outside the 3D viewport (it never reached
+## [method _forward_3d_gui_input]): the next mouse event there shows the button up. Without this the
+## next press continued the old stroke, merging two strokes into one undo step.
+func _end_released_stroke(event: InputEvent) -> void:
+	var mouse := event as InputEventMouse
+	if _stroke_node == null or mouse == null or (mouse.button_mask & MOUSE_BUTTON_MASK_LEFT) != 0:
+		return
+	var button := event as InputEventMouseButton
+	if button != null and button.button_index == MOUSE_BUTTON_LEFT and not button.pressed:
+		return # the release itself: handled where it arrives
+	end_sculpt_stroke()
 
 
 ## The brush outline under the mouse while the Sculpt tool is on.
@@ -926,7 +951,11 @@ func _forward_3d_draw_over_viewport(overlay: Control) -> void:
 	var colors := {GADSSculpt.Mode.RAISE: Color(1.0, 0.75, 0.3), GADSSculpt.Mode.LOWER: Color(0.4, 0.7, 1.0),
 		GADSSculpt.Mode.SMOOTH: Color(0.6, 1.0, 0.6), GADSSculpt.Mode.FLATTEN: Color(1.0, 1.0, 1.0)}
 	var color: Color = colors.get(GADSSculpt.tool_mode, Color.WHITE)
-	if terrain != null and GADSSculpt.tool_paint >= TerrainInspector.CUT_HOLES:
+	if terrain != null and GADSSculpt.tool_paint == TerrainInspector.PAINT_COLOUR:
+		color = Color(GADSSculpt.terrain_colour, 1.0) # the tint being painted
+	elif terrain != null and GADSSculpt.tool_paint == TerrainInspector.PAINT_WETNESS:
+		color = Color(0.3, 0.55, 1.0) # water blue
+	elif terrain != null and GADSSculpt.tool_paint >= TerrainInspector.CUT_HOLES:
 		color = Color(1.0, 0.2, 0.15) if GADSSculpt.tool_paint == TerrainInspector.CUT_HOLES else Color(0.2, 0.9, 0.9)
 	elif terrain != null and GADSSculpt.tool_paint >= 0:
 		color = Color(1.0, 0.45, 0.9)
@@ -1009,20 +1038,37 @@ func sculpt_at(target: Node3D, origin: Vector3, direction: Vector3) -> bool:
 ## One dab on a terrain: its heights (Raise, Lower, Smooth, Flatten) or, with
 ## GADSSculpt.tool_paint >= 0, its layers (0-2) or holes (TerrainInspector.CUT_HOLES, FILL_HOLES).
 func _terrain_dab(terrain: GADSTerrain3D, origin: Vector3, direction: Vector3) -> bool:
+	if terrain == _eroding:
+		return false # its erosion result would overwrite the stroke
 	# The brush lands on the surface as if the holes were closed (Fill Holes needs them).
 	var hit := terrain.intersect_ray(origin, direction, 1e6, false)
 	if not hit.is_finite():
 		return false
 	if _stroke_node == null:
+		if GADSTerrainEdit.refuses(terrain, "a brush stroke"):
+			return true # once per press (motion dabs only continue a stroke): no stroke, no undo step
 		_stroke_node = terrain
-		_stroke_kind = "holes" if GADSSculpt.tool_paint >= TerrainInspector.CUT_HOLES else ("splat" if GADSSculpt.tool_paint >= 0 else "height")
+		var paint := GADSSculpt.tool_paint
+		if paint == TerrainInspector.PAINT_COLOUR or paint == TerrainInspector.PAINT_WETNESS:
+			_stroke_kind = "surface" # the Colour and Wetness brushes share one RGBA map (Stage 6)
+		elif paint >= TerrainInspector.CUT_HOLES:
+			_stroke_kind = "holes"
+		elif paint >= 0:
+			_stroke_kind = "splat"
+		else:
+			_stroke_kind = "height"
 		_stroke_was_editable = _terrain_map(terrain, "editable")
 		_stroke_original = terrain.get(_terrain_map(terrain, "property"))
 		_stroke_before = terrain.call(_terrain_map(terrain, "getter"))
 		_stroke_rect = Rect2i()
 		_stroke_flatten = hit.y
 	var rect: Rect2i
-	if _stroke_kind == "holes":
+	if _stroke_kind == "surface":
+		if GADSSculpt.tool_paint == TerrainInspector.PAINT_COLOUR:
+			rect = terrain.paint_colour(hit, GADSSculpt.terrain_radius, GADSSculpt.terrain_colour, 0.25)
+		else:
+			rect = terrain.paint_wetness(hit, GADSSculpt.terrain_radius, GADSSculpt.terrain_wetness, 0.25)
+	elif _stroke_kind == "holes":
 		rect = terrain.cut_holes(hit, GADSSculpt.terrain_radius, GADSSculpt.tool_paint == TerrainInspector.FILL_HOLES)
 	elif _stroke_kind == "splat":
 		rect = terrain.paint_splatmap(hit, GADSSculpt.terrain_radius, maxi(GADSSculpt.tool_paint, 0), 0.25)
@@ -1069,7 +1115,7 @@ func _end_terrain_stroke(terrain: GADSTerrain3D) -> void:
 	var property: String = _terrain_map(terrain, "property")
 	var setter: String = _terrain_map(terrain, "setter")
 	var undo := get_undo_redo()
-	undo.create_action({"splat": "GADS Terrain Paint", "holes": "GADS Terrain Holes"}.get(_stroke_kind, "GADS Terrain Sculpt"), UndoRedo.MERGE_DISABLE, terrain)
+	undo.create_action({"splat": "GADS Terrain Paint", "holes": "GADS Terrain Holes", "surface": "GADS Terrain Surface Paint"}.get(_stroke_kind, "GADS Terrain Sculpt"), UndoRedo.MERGE_DISABLE, terrain)
 	if not _stroke_was_editable:
 		undo.add_do_property(terrain, property, terrain.get(property))
 	undo.add_do_method(terrain, setter, _stroke_rect.position, after)
@@ -1089,6 +1135,7 @@ func _terrain_map(terrain: GADSTerrain3D, what: String) -> Variant:
 		"height": {"property": "heightmap", "getter": "get_height_image", "setter": "set_height_region", "editable": "is_height_editable"},
 		"splat": {"property": "splatmap", "getter": "get_splat_image", "setter": "set_splat_region", "editable": "is_splat_editable"},
 		"holes": {"property": "holes", "getter": "get_hole_image", "setter": "set_hole_region", "editable": "is_holes_editable"},
+		"surface": {"property": "surfacemap", "getter": "get_surface_image", "setter": "set_surface_region", "editable": "is_surface_editable"},
 	}[_stroke_kind]
 	return terrain.call(names["editable"]) if what == "editable" else names[what]
 
@@ -1096,7 +1143,56 @@ func _terrain_map(terrain: GADSTerrain3D, what: String) -> Variant:
 ## Runs [param edit] (a callable that changes [param terrain]'s heights at once: Generate, Erode)
 ## as one undoable action named [param action_name]; the heightmap is saved after it.
 func edit_terrain_heights(terrain: GADSTerrain3D, action_name: String, edit: Callable) -> void:
+	if terrain == _eroding:
+		return # the running erosion would overwrite it
 	GADSTerrainEdit.run(terrain, action_name, edit, true, false, get_undo_redo())
+
+
+## Erodes [param terrain] as one undoable action: natively at once, else (GDScript, seconds) on a
+## worker thread, applied when done. It runs here, not in the inspector, which is freed whenever
+## the selection changes; while it runs the brushes and the other height edits leave that terrain
+## alone, so the result overwrites nothing made meanwhile.
+func erode_terrain(terrain: GADSTerrain3D, params: Dictionary) -> void:
+	if terrain == null or _eroding != null or GADSTerrainEdit.refuses(terrain, "Erode"):
+		return
+	if GADSProcedural.is_available() and not GADSProcedural.force_gdscript:
+		edit_terrain_heights(terrain, "Erode GADS Terrain", func() -> void: terrain.erode(params))
+		return
+	var height := terrain.get_height_image()
+	if height == null:
+		return
+	if _stroke_node == terrain:
+		end_sculpt_stroke()
+	var p := terrain.erosion_params(params)
+	var result := []
+	_eroding = terrain
+	GADSTerrainEdit.set_locked(terrain, true) # a road's Apply to Terrain waits for it too
+	_erode_task = WorkerThreadPool.add_task(func() -> void: result.append(GADSProcedural.erode_image(height, p)), false, "GADS terrain erosion")
+	_finish_erosion(weakref(self), weakref(terrain), _erode_task, result)
+
+
+## Whether a GDScript erosion is running for [param terrain].
+func is_eroding(terrain: GADSTerrain3D) -> bool:
+	return terrain != null and terrain == _eroding
+
+
+## Waits for the erosion task in a static function: a plugin disabled meanwhile (it waited for the
+## task in _exit_tree) is not resumed; a terrain freed meanwhile gets nothing.
+static func _finish_erosion(plugin_ref: WeakRef, terrain_ref: WeakRef, task: int, result: Array) -> void:
+	var tree := Engine.get_main_loop() as SceneTree
+	while not WorkerThreadPool.is_task_completed(task):
+		await tree.process_frame
+	var plugin := plugin_ref.get_ref() as EditorPlugin
+	if plugin == null or plugin.get("_erode_task") != task:
+		return # disabled, which already waited for the task
+	WorkerThreadPool.wait_for_task_completion(task)
+	plugin.set("_erode_task", -1)
+	plugin.set("_eroding", null)
+	var terrain := terrain_ref.get_ref() as GADSTerrain3D
+	GADSTerrainEdit.set_locked(terrain, false)
+	if terrain != null and terrain.is_inside_tree() and not result.is_empty() and result[0] != null:
+		var img: Image = result[0]
+		plugin.call("edit_terrain_heights", terrain, "Erode GADS Terrain", func() -> void: terrain.apply_heights(img))
 
 
 ## The mesh the Paint tool paints on [param node]: a GADSMeshInstance3D's source mesh, else its mesh.
@@ -1209,4 +1305,7 @@ func validate() -> void:
 	if root == null:
 		push_warning("GADS: open a scene first.")
 		return
-	GADSValidator.print_report(GADSValidator.validate(root))
+	var issues := GADSValidator.validate(root, true) # also upgrades pre-1.1 layered materials
+	GADSValidator.print_report(issues)
+	if issues.any(func(i: Dictionary) -> bool: return i.get("fixed", false)):
+		EditorInterface.mark_scene_as_unsaved()

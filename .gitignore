@@ -3,8 +3,9 @@
 .import/
 *.translation
 
-# Machine-local engine path for tools/godot.py
+# Machine-local engine path for tools/godot.py, Blender path for tests/run_all.py
 tools/.godot_path
+tools/.blender_path
 
 # Build output, logs, test captures
 build/

@@ -4,6 +4,183 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [1.1.0] - 2026-12-07
+
+### Added
+
+- **Several cameras: split screen and second viewports.** `GADSManager.extra_cameras` (or
+  `add_camera(camera)` / `remove_camera(camera)`) gives each extra camera its own copy of every
+  near-camera field (at most `extra_camera_levels` rings, default 2) and its own pebble window,
+  seen only by that camera: the copies sit on the render layers in `camera_layers` (17-20 by
+  default) and the manager owns those bits of the cameras' cull masks (other bits stay as the game
+  sets them at runtime), restoring only them when the cameras go. `parallax_only_cameras`
+  (`add_camera(camera, false)`) see the world with parallax only, without any field; so does an
+  extra camera beyond the available `camera_layers` bits (with a warning). A registered camera
+  freed without `remove_camera()` is dropped with its copies; managers keep their cameras apart
+  (one leaving the tree no longer clears another's) and a manager re-entering the tree applies its
+  cameras again. Under a streaming terrain a copy stays hidden until its own ground window is
+  bound. Copies may cast shadows: Godot 4.7.2 culls shadow casters by the rendering camera's cull
+  mask for directional, omni and spot lights (measured in the field tests), so they shadow only
+  their own camera's view. Streaming terrains keep the regions, chunks and collision near every registered
+  camera and build a detail-field ground window around each extra one; streamed bakes stay loaded
+  near any of them. With one camera nothing changes (no copies, no layer or mask changes).
+  Measured in the new `demo/split_screen.tscn` (GTX 1080, Ultra, 960 x 540 halves): the second
+  half costs 2.05-2.12 ms GPU with its own field against 1.22-1.36 ms parallax only. New field
+  API: `get_camera()`, `set_views()`, `get_view_cameras()`, `get_view_mesh_instance()`,
+  `get_view_material()`, `get_view_levels()`, `get_main_layer()`, `set_view_ground()`,
+  `view_ground_streamed`, `set_material_parameter()` (a parameter set directly on
+  `get_material()` reaches the main grid only, not the copies or pebbles), and an
+  optional ring count on `get_reach()`, `get_snap()`, `get_fade_range()`, `get_morph_range()`,
+  `snapped_origin()`; scatter: `get_window_cell(camera)`, `get_view_particles(camera)`. Field and
+  terrain tests cover it (split screen with cameras 30 m apart; streaming around two corners).
+
+### Changed
+
+- **Layered materials carry their main layer in the texture arrays (terrain parity Stage 1c).**
+  The four `layer_*` `sampler2DArray`s now hold the main layer as slice 0 and the extra layers as
+  slices 1-3, and the layered variants no longer declare `albedo_texture` / `normal_texture` /
+  `orm_texture` / `height_texture`: a layered fragment shader declares 8 samplers of its own
+  instead of 12 (measured from the variants' uniform lists; single-layer variants unchanged at 6).
+  Each slice keeps its texture's colour space, and its imported mips when its map already has the
+  arrays' shared resolution and is square; a map that is resized into the array (another size, or
+  over 2048 px, which Validate Setup now warns about) gets freshly generated mips. The main maps' source
+  textures are kept as `gads_layer_sources` metadata (an undeclared shader parameter is not saved)
+  and read through the new `GADSMaterials.get_texture()`; `GADSMaterials.set_texture()` rebuilds
+  a channel's array, and `GADSMaterials.upgrade_layered()` converts a layered material saved with
+  the old three-slice arrays. The bake, the exporter, GI proxies, the profiler, Validate Setup,
+  the near-camera field and `combine_layers()` read the main maps through `get_texture()`. Since
+  Godot's inspector has no slots for undeclared parameters, the GADS material inspector shows the
+  four main maps of a layered material (undoable, through `set_texture()`). The arrays are
+  uncompressed: about 5.33 MiB per 1024 x 1024 slice with mips, 21 MiB per layer's four maps and
+  85 MiB per layered material at 1024 (all 4 slices are allocated); compression is left to a
+  later performance pass.
+
+  **Migration from 1.0:** layered materials saved by 1.0 are upgraded in memory wherever GADS meets
+  them (`GADSManager`, `GADSTerrain3D`, `GADSMeshInstance3D`, `GADS.surface()`, the material
+  inspector, `set_texture()`, Validate Setup), so they draw correctly without changes. To store
+  the new layout, run **GADS: Validate Setup** in the editor once per scene: it reports each old
+  material, upgrades it, saves it if it is a file of its own and marks the scene unsaved for a
+  built-in one. Scripts that read or wrote `albedo_texture` / `normal_texture` / `orm_texture` /
+  `height_texture` on a layered material with `get_shader_parameter()` /
+  `set_shader_parameter()` must use `GADSMaterials.get_texture()` / `set_texture()`.
+  Whether the layered terrain now links in a browser is not verified yet: the demo keeps its
+  single-material web fallback behind `WEB_LAYERED_TERRAIN`.
+
+### Fixed
+
+- **The 1.0.1 and 1.0.2 fixes are in 1.1** (merged from the 1.0.x line): no displacement field
+  flicker with physics interpolation on, and no sheets, stripes or shards at drops in the ground
+  (see their entries below). The extra cameras' field and pebble copies are not
+  physics-interpolated either.
+- **A `GADSManager` no longer costs a GPU readback per spawned mesh.** With `prop_geometry` off
+  (the default) the manager still checked every `MeshInstance3D` entering the tree as a prop
+  candidate, and that check asked the RenderingServer for the surface type of any non-`ArrayMesh`
+  (`BoxMesh`, `SphereMesh`, ...), reading the surface back from the GPU before the cheap material
+  test ruled it out: a game keeping one manager alive paid ~0.3 ms or more for every projectile,
+  pickup or view model it spawned. Props are now considered only while `prop_geometry` is on
+  (switching it on scans the tree once), the candidate test looks at the materials first, and
+  `GADSMeshBaker.surface_primitive()` answers a `PrimitiveMesh` without the RenderingServer
+  (triangles; `PointMesh` points). `GADSMeshBaker.rs_surface_reads` counts the remaining readbacks;
+  the logic tests check that spawning 200 primitive meshes takes none, and the bake tests check the
+  answer against the RenderingServer for every `PrimitiveMesh` type.
+- **Editing a sparse terrain no longer flattens the regions that are not loaded.** On a
+  `GADSTerrain3D` streaming from region files, an edit built whole-terrain maps from the resident
+  regions only (the rest flat at `height_offset`, no splat, no holes), and `save_regions()` could
+  then write that over the far region files. Every edit (`sculpt`, `paint_splatmap`,
+  `paint_colour` / `paint_wetness`, `flatten_path`, `cut_holes`, `erode`, `apply_heights`,
+  `generate_heights`, `make_*_editable`, `set_*_region`, `get_*_image`) now refuses there with an
+  error and changes nothing; `save_regions()` writes nothing to the terrain's own region directory
+  and refuses another one. Assigning `holes` now leaves sparse mode like the other maps.
+- **Terrain painting no longer races the streaming worker threads.** Chunk and ground-window tasks
+  read the painted weights while `paint_layer` could write into the same dictionary (it copied only
+  while chunk tasks ran) and `set_painted_weights` / `clear_paint` replaced it. Each task now gets
+  the weights it started with; painting while any task runs paints into a copy.
+- **`chunk_quads` and region headers are validated.** A script value that is not a power of two
+  (48, 100) made the chunk builders read before the heights buffer or index past the vertices; it
+  is now snapped to the nearest power of two in 8..256 with a warning, and `load_regions()` refuses
+  files whose header has an invalid `chunk_quads` or size.
+- **Procedural craters and ripples no longer hang on large maps**: `height_image()` caps `scale` at
+  1024 (beyond it `scale^2` overflowed) and the spot count at 2e9 texel-spot pairs, with a warning.
+- **One `GADSDeformationField` owns the shader globals.** Two fields swapped them every frame
+  (flicker). The first in the tree keeps them, another warns and stays inactive; `make_active()`
+  and `is_active()` are new, and the owner leaving hands them on. `set_state()` / `load_from()`
+  refuse data of the wrong size.
+- **The near field's self-shadow** marches the ground weights the view ray used, not the blend
+  weights at the hit (wrong shadows at layer transitions).
+- **Depth write** rounds the depth relative to the nearer end of 0..1, so a conventional depth range
+  (Compatibility) no longer steps by centimetres a few metres out.
+- **Pebbles** hide while their field has no ground (a runtime bake running or failed); the field has
+  `has_ground()`.
+- **`get_surface_height()`** reads a layer's height map again after its texture changes
+  (`set_image`, a reimport) and keeps CPU copies only of the current layers' maps.
+- **Prop geometry** drops a candidate whose mesh was cleared (an error four times a second) and
+  restarts a proxy whose source mesh changed.
+- **`GADSReliefCollider3D`** without a source searches the scene twice a second, not every physics
+  tick.
+- **Editor**: a terrain stroke released outside the 3D viewport ends at the next mouse event (it
+  merged with the next stroke into one undo step); the GDScript erosion runs in the plugin, so it
+  survives the inspector being freed, and the brushes leave the terrain alone until its result
+  lands; a main-map change on a pre-1.1 layered material upgrades it before recording the undo, so
+  undo no longer writes empty layer sources over its old arrays.
+- **Tests**: `run_all.py` finds Blender through `BLENDER_BIN`, `tools/.blender_path` or `PATH` and
+  prints a SKIP line when there is none (it was a hard-coded path); suites list the warnings and
+  errors they provoke on purpose.
+- **A sparse terrain set to `stream_radius = 0`** loads its region files whole (it rebuilt from
+  empty maps, and an edit and `save_regions()` then wrote flat regions over the files); edits and
+  saves are refused while it holds only resident regions, and the editor's brushes, Generate,
+  Erode and a road's Apply to Terrain say so once at their start (no empty undo step). A road's
+  Apply to Terrain also waits while the editor's GDScript erosion of that terrain runs.
+- **Depth write** on a conventional depth range rounds far depths to at least 2^-21 (finer steps
+  did not round at all next to 1).
+- **Pebbles of an extra camera's view** hide too while the field has no ground.
+
+### Performance
+
+Measured with the new `tests/perf_bench.gd` and `tests/benchmark.gd` on the GTX 1080 machine
+(before / after, same run conditions; `docs/benchmark_results.md` has the tables):
+
+- **The near field's control-map branch** is compiled only into field variants a terrain with a
+  control map uses (`gads_field_*_control`): since the per-texel control map every field marched
+  with a runtime branch on it in each relief sample, bound or not, which a bisect of the preset
+  benchmark found worth about 2.5 ms at Ultra (1080p). Ultra's added GPU time 7.1 -> 4.6 ms; the
+  hills demo 6.40 -> 5.66 ms. The presets are still over their targets: the features added since
+  the last measurement (layers as texture arrays, surface paint, flow, masks, per-node variation,
+  fade by size and the debug views) cost the rest, without a single culprit; see
+  `docs/benchmark_results.md`.
+
+- **Layer texture arrays** keep the sources' VRAM compression (a slice at the array's size is the
+  source's own data and mips; a resized or empty one is compressed alike, else RGBA8 as before),
+  store height as half float (32-bit float where a source is), get one slice per defined layer (not per
+  layer at a non-zero amount, so one faded in at runtime keeps its own maps) and
+  are shared by source textures: a terrain's material, its detail field and other terrains with
+  the same layers hold one copy. Hills demo: layer arrays 171 MB -> 16 MB, the scene's texture
+  memory 314 MB -> 159 MB, `GADSTerrain3D.rebuild()` 2.44 s -> 0.18 s.
+- **Terrain brushes** re-slice only the regions an edit touches, write the detail field's ground
+  data into the texture it already draws, update the whole terrain's collision once a frame and
+  build ground data natively after `paint_layer()`. On a 2049 x 2049 terrain of 16 regions with an
+  8 m brush: a sculpt dab 86 -> 22 ms, a splat dab 117 -> 22 ms, a colour dab 160 -> 4.5 ms, a
+  frame of a stroke (4 sculpt dabs and the flush) 744 -> 72 ms. The flush after a splat or colour dab (36 / 54 ms)
+  still converts and uploads the whole map texture: Godot 4.7 has no partial texture upload for scripts.
+- **Runtime tessellation** copies the height maps into the tessellator and builds their pyramids on
+  its worker thread: the cliff demo's view-dependent refresh takes 1.7 ms of the main thread
+  instead of 11.4 ms.
+- **`get_surface_height()` / `raycast_surface()`** sample cached arrays (no `get_pixel`, arrays or
+  Dictionary per sample, the deformation field found once per query): 49.6 -> 34.5 us a sample,
+  76 -> 47 ms for a 3.1 m ray (same results), thread-safe. What is left is GDScript arithmetic on
+  16 texels a sample.
+- **16-bit grey PNG heightmaps** are inflated and unfiltered by the engine's PNG loader: an
+  8192 x 8192 map imports in 7.8 s instead of 78 s (R16 stays at 3.5 s).
+- **`GADSDeformationField`** moves its window in steps of 1/32 of its side (each move uploads the
+  texture): 3.7 -> 0.02 ms a frame for a 1024^2 window following a walker; its shader globals are
+  set only when they change.
+- No per-frame arrays in the manager's camera check and the cluster sync check.
+- Not done: the native items of the audit (crater spot binning, raw-pointer array access, native
+  input validation) need every shipped library rebuilt, and Linux cannot be built on the Windows
+  build host (`docs/TODO_NATIVE_PLATFORMS.md`). Partial texture uploads are not possible from
+  scripts in Godot 4.7 (an `ImageTexture`'s RenderingDevice texture cannot be copied into).
+
 ## [1.0.2] - 2026-11-10
 
 ### Fixed

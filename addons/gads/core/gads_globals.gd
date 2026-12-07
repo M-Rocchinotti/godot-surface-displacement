@@ -21,8 +21,8 @@ extends RefCounted
 ## [code]gads_dfg[/code]  the multiple-scattering term of Godot's BRDF (tools/make_dfg_lut.py).
 ## [code]gads_deform[/code]  runtime deformation (GADSDeformationField): r = depth pressed down (m,
 ##     negative = raised) when stamped, g = the time of the stamp (s).
-## [code]gads_deform_params[/code]  x, z: the deformation window's origin (m), y: its side (m), w: the
-##     deepest deformation (m; 0 = no deformation).
+## [code]gads_deform_params[/code]  x, y: the deformation window's origin (world X, Z; m), z: its side
+##     (m), w: the deepest deformation (m; 0 = no deformation).
 ## [code]gads_deform_time[/code]  x: now (s, the field's clock), y: recovery (m per second), z, w: unused.
 ## [code]gads_weather[/code]  surface effects on every GADS material (GADSManager's weather): x: rain
 ##     wetness, y: snow cover, z: puddle level (all 0..1), w: unused.

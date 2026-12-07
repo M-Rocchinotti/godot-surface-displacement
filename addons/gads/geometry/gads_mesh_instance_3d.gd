@@ -247,6 +247,8 @@ func _ready() -> void:
 	if baked and mesh == null and not is_streaming():
 		push_warning("GADS: %s lost its baked mesh (%s); showing the source mesh until it is baked again." % [name, bake_stats.get("path", "?")])
 		_apply_state({"baked": false})
+	# A layered material saved before v1.1 carries its main maps outside its texture arrays.
+	GADSMaterials.upgrade_layered_of(self)
 	_apply_parameter()
 	_update_collision()
 	_sync_clusters()
@@ -423,7 +425,7 @@ func _process(delta: float) -> void:
 			_complete(_baker.finish())
 		else:
 			bake_progress.emit(_baker.get_progress(), _baker.get_triangle_count())
-	if not _cluster_nodes.is_empty() and _draw_snapshot() != _cluster_snapshot:
+	if not _cluster_nodes.is_empty() and _draw_changed():
 		_sync_clusters()
 		_update_fallback()
 	if is_streaming() or not _stream_request.is_empty():
@@ -601,8 +603,11 @@ func _apply_state(state: Dictionary) -> void:
 	notify_property_list_changed()
 
 
-## The Compatibility (OpenGL/WebGL) renderer ignores instance shader parameters, so the baked flag
-## cannot ride [constant BAKED_PARAMETER] there. Detected once by the absence of a RenderingDevice.
+## Whether to also carry the baked flag on a material duplicate (Compatibility: no RenderingDevice).
+## Older engines' Compatibility renderer ignored instance shader parameters; on Godot 4.7.2's
+## desktop OpenGL [constant BAKED_PARAMETER] does reach the shader (also for mesh-surface materials,
+## which the duplicate does not cover; tests/renderer_tests.gd checks that), so the duplicate is a
+## safety net for material_override. WebGL 2 is not verified.
 static func _instance_uniforms_unsupported() -> bool:
 	return RenderingServer.get_rendering_device() == null
 
@@ -941,12 +946,18 @@ func _poll_stream(wait: bool) -> void:
 		_show_stream(loaded)
 
 
-## The camera's distance to the centre of the mesh's bounds (INF without a camera).
+## The nearest camera's distance to the centre of the mesh's bounds (INF without a camera): this
+## node's camera and the manager's extra cameras (see [method GADSManager.get_stream_cameras]).
 func _stream_camera_distance() -> float:
 	var cam := _view_camera_node()
-	if cam == null or source_mesh == null:
+	if source_mesh == null:
 		return INF
-	return cam.global_position.distance_to((global_transform * source_mesh.get_aabb()).get_center())
+	var centre := (global_transform * source_mesh.get_aabb()).get_center()
+	var distance := cam.global_position.distance_to(centre) if cam != null else INF
+	for extra in GADSManager.get_stream_cameras():
+		if is_instance_valid(extra):
+			distance = minf(distance, (extra as Camera3D).global_position.distance_to(centre))
+	return distance
 
 
 ## Shows [param m] (the loaded bake) or, with null, lets the bake go.
@@ -1002,6 +1013,22 @@ func get_cluster_count() -> int:
 ## The internal children that draw a clustered bake's other clusters.
 func get_cluster_nodes() -> Array[MeshInstance3D]:
 	return _cluster_nodes
+
+
+## Whether a property the clusters copy differs from [member _cluster_snapshot] (per frame: compared
+## in place, no new array).
+func _draw_changed() -> bool:
+	var n := CLUSTER_SYNCED.size()
+	var count := get_surface_override_material_count()
+	if _cluster_snapshot.size() != n + count:
+		return true
+	for i in n:
+		if get(CLUSTER_SYNCED[i]) != _cluster_snapshot[i]:
+			return true
+	for s in count:
+		if get_surface_override_material(s) != _cluster_snapshot[n + s]:
+			return true
+	return false
 
 
 func _draw_snapshot() -> Array:
