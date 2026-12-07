@@ -245,6 +245,8 @@ func set_control_map(map: Texture2D, rect: Vector4) -> void:
 	_control_map = map
 	_control_rect = new_rect
 	_control_dirty = true
+	if _material != null:
+		_material.shader = _field_shader(_quality) # the control-map variant only while one is bound
 
 
 ## Binds a per-texel painted surface map (Stage 6) so the field tints its albedo and darkens / glosses
@@ -842,7 +844,8 @@ func _sync_view(v: Dictionary, ground: Dictionary) -> void:
 
 
 func _field_shader(quality: GADSMaterials.Quality) -> Shader:
-	return load(GADSMaterials.VARIANT_DIR + "gads_field_%s.gdshader" % GADSMaterials.QUALITY_NAMES[quality])
+	var control := "_control" if _control_map != null and _control_rect.z > 0.0 else ""
+	return load(GADSMaterials.VARIANT_DIR + "gads_field_%s%s.gdshader" % [GADSMaterials.QUALITY_NAMES[quality], control])
 
 
 ## Sets a material parameter only when its value changes: setting a texture parameter, even to

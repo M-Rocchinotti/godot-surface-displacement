@@ -25,8 +25,10 @@
 // exactly as the ground material does. The shading therefore equals the ground's parallax
 // shading wherever the two overlap, and the field fades into the ground seamlessly.
 //
-// Defines: GADS_POM (parallax on the proxy) and GADS_SELF_SHADOW (requires GADS_POM; self-shadowing
-// light()).
+// Defines: GADS_POM (parallax on the proxy), GADS_SELF_SHADOW (requires GADS_POM; self-shadowing
+// light()) and GADS_FIELD_CONTROL (the per-texel control map's layer selection: compiled in only for
+// a field that has one bound, as its runtime branch inside the march cost about 2.5 ms at Ultra on
+// a GTX 1080 even unbound).
 
 #include "res://addons/gads/render/shaders/gads_common.gdshaderinc"
 #include "res://addons/gads/render/shaders/gads_ground.gdshaderinc"
@@ -131,6 +133,7 @@ float gads_field_height_blend(float below, float above, float m, float width) {
 // no map is bound there (sentinel: a real mask is 0..1), so the caller keeps its ground-bake
 // weights. textureLod with an explicit level is safe in the march's non-uniform control flow.
 vec3 gads_control_masks(vec2 xz) {
+#ifdef GADS_FIELD_CONTROL
 	if (control_rect.z <= 0.0) {
 		return vec3(-1.0, 0.0, 0.0);
 	}
@@ -139,6 +142,9 @@ vec3 gads_control_masks(vec2 xz) {
 		return vec3(-1.0, 0.0, 0.0);
 	}
 	return textureLod(control_map, uv, 0.0).rgb;
+#else
+	return vec3(-1.0, 0.0, 0.0); // a variant without the control map: the branches on it fold away
+#endif
 }
 
 // The painted surface (Stage 6) at world xz: RGB a colour tint, A an extra wetness, or the no-op

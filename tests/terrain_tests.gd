@@ -1621,8 +1621,9 @@ func test_control_map() -> void:
 	await h.frames(8)
 	var field := ft.get_detail_field()
 	var fmat := field.get_material() if field != null else null
-	check(field != null and field.visible and fmat != null and fmat.get_shader_parameter("control_map") is Texture2D,
-		"the detail field is bound the same control map")
+	check(field != null and field.visible and fmat != null and fmat.get_shader_parameter("control_map") is Texture2D
+		and fmat.shader.resource_path.ends_with("_control.gdshader"),
+		"the detail field is bound the same control map (and draws with its control-map variant)")
 	var with_field := await h.capture()
 	var field_b := boundary_x(with_field, cy, Vector2(0, 0), 0.02, -1.0, 1.0)
 	field.visible = false # the chunks show in its place
@@ -1804,6 +1805,8 @@ func test_ground_data() -> void:
 	root.add_child(t)
 	var field := t.get_detail_field()
 	check(field != null and field.layers.size() == 2 and field.ground_bake != null, "the detail field takes the terrain's layers and ground data")
+	check(not field.get_material().shader.resource_path.ends_with("_control.gdshader"),
+		"without a control map the field draws with the variant that has none (its branch cost 2.5 ms at Ultra)")
 	var bake := field.ground_bake
 	check(is_equal_approx(bake.texel_size, 0.25) and bake.get_size() == Vector2i(257, 257), "the ground data has half the vertex spacing (%s at %.2f m)" % [bake.get_size(), bake.texel_size])
 	check(absf(bake.sample(Vector2(-32.0 + 0.5 * 7, -32.0 + 0.5 * 9))["height"] - t.get_height(Vector3(-32.0 + 0.5 * 7, 0, -32.0 + 0.5 * 9))) < 1e-3,
