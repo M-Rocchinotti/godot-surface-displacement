@@ -341,6 +341,8 @@ func _exit_tree() -> void:
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
 		_wait_tasks()
+	elif what == NOTIFICATION_ENTER_TREE and _sparse and not is_streaming():
+		_queue_rebuild() # stream_radius went to 0 while out of the tree: rebuild() loads it whole
 
 
 func _get_configuration_warnings() -> PackedStringArray:
@@ -377,6 +379,8 @@ func rebuild() -> void:
 	_queued = false
 	if not is_inside_tree():
 		return
+	if _sparse and not is_streaming() and not _region_dir.is_empty() and load_regions(_region_dir):
+		return # stream_radius went to 0 while out of the tree: loaded whole (load_regions rebuilt it)
 	var t0 := Time.get_ticks_usec()
 	_wait_tasks()
 	_free_chunks()
