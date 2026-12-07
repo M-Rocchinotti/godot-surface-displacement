@@ -152,3 +152,19 @@ without starting); macOS minutes count ten times. Prefer the Mac.
   `addons/gads/native/bin/` are committed.
 - Done means: the new targets build, their libraries are committed and listed, the desktop tests
   still pass, Android and Web exports run the demo natively, and the docs match.
+
+## Pending native performance work (needs every platform rebuilt)
+
+Found by the v1.1 audit, measured paths in `tests/perf_bench.gd`; not done because a native source
+change needs every committed library rebuilt from the same source (the build-hash test), and this
+Windows host has no Linux toolchain (no WSL distribution installed; the Android NDK 28.1 under E:\Android and Emscripten under
+E:\emsdk are there). Do them together on a host that can build Linux x86_64 and ARM64 too:
+
+- Crater spots binned by cell (`native/src/proc/height_gen.cpp`): every texel loops over every spot.
+- The terrain mesher reads the engine arrays through `ptr()` / `ptrw()` instead of one
+  `operator[]` call per element (`native/src/gads_terrain_mesher.cpp`), and runs its grid passes in
+  `parallel_for`.
+- Native input validation of `chunk_quads` (a power of two) and the LOD count (at most
+  log2(chunk_quads) + 1); GDScript validates both today.
+- Height maps keep one copy of level 0 instead of avg / lo / hi (`tess/height_map.cpp`), and the
+  tessellator's results are copied with `ptrw()` (`gads_tessellator.cpp`).

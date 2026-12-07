@@ -121,6 +121,57 @@ All notable changes to this project are documented here. The format follows
 - **Tests**: `run_all.py` finds Blender through `BLENDER_BIN`, `tools/.blender_path` or `PATH` and
   prints a SKIP line when there is none (it was a hard-coded path); suites list the warnings and
   errors they provoke on purpose.
+- **A sparse terrain set to `stream_radius = 0`** loads its region files whole (it rebuilt from
+  empty maps, and an edit and `save_regions()` then wrote flat regions over the files); edits and
+  saves are refused while it holds only resident regions, and the editor's brushes, Generate,
+  Erode and a road's Apply to Terrain say so once at their start (no empty undo step). A road's
+  Apply to Terrain also waits while the editor's GDScript erosion of that terrain runs.
+- **Depth write** on a conventional depth range rounds far depths to at least 2^-21 (finer steps
+  did not round at all next to 1).
+- **Pebbles of an extra camera's view** hide too while the field has no ground.
+
+### Performance
+
+Measured with the new `tests/perf_bench.gd` and `tests/benchmark.gd` on the GTX 1080 machine
+(before / after, same run conditions; `docs/benchmark_results.md` has the tables):
+
+- **The near field's control-map branch** is compiled only into field variants a terrain with a
+  control map uses (`gads_field_*_control`): since the per-texel control map every field marched
+  with a runtime branch on it in each relief sample, bound or not, which a bisect of the preset
+  benchmark found worth about 2.5 ms at Ultra (1080p). Ultra's added GPU time 7.1 -> 4.6 ms; the
+  hills demo 6.40 -> 5.66 ms. The presets are still over their targets: the features added since
+  the last measurement (layers as texture arrays, surface paint, flow, masks, per-node variation,
+  fade by size and the debug views) cost the rest, without a single culprit; see
+  `docs/benchmark_results.md`.
+
+- **Layer texture arrays** keep the sources' VRAM compression (a slice at the array's size is the
+  source's own data and mips; a resized or empty one is compressed alike, else RGBA8 as before),
+  store height as half float (32-bit float where a source is), get one slice per layer in use and
+  are shared by source textures: a terrain's material, its detail field and other terrains with
+  the same layers hold one copy. Hills demo: layer arrays 171 MB -> 16 MB, the scene's texture
+  memory 314 MB -> 159 MB, `GADSTerrain3D.rebuild()` 2.44 s -> 0.18 s.
+- **Terrain brushes** re-slice only the regions an edit touches, write the detail field's ground
+  data into the texture it already draws, update the whole terrain's collision once a frame and
+  build ground data natively after `paint_layer()`. On a 2049 x 2049 terrain of 16 regions with an
+  8 m brush: a sculpt dab 86 -> 22 ms, a splat dab 117 -> 22 ms, a colour dab 160 -> 4.5 ms, a
+  frame of a stroke (4 sculpt dabs and the flush) 744 -> 72 ms. The flush after a splat or colour dab (36 / 54 ms)
+  still converts and uploads the whole map texture: Godot 4.7 has no partial texture upload for scripts.
+- **Runtime tessellation** copies the height maps into the tessellator and builds their pyramids on
+  its worker thread: the cliff demo's view-dependent refresh takes 1.7 ms of the main thread
+  instead of 11.4 ms.
+- **`get_surface_height()` / `raycast_surface()`** sample cached arrays (no `get_pixel`, arrays or
+  Dictionary per sample, the deformation field found once per query): 49.6 -> 32.7 us a sample,
+  76 -> 45 ms for a 3.1 m ray (same results). What is left is GDScript arithmetic on 16 texels a sample.
+- **16-bit grey PNG heightmaps** are inflated and unfiltered by the engine's PNG loader: an
+  8192 x 8192 map imports in 7.8 s instead of 78 s (R16 stays at 3.5 s).
+- **`GADSDeformationField`** moves its window in steps of 1/32 of its side (each move uploads the
+  texture): 3.7 -> 0.02 ms a frame for a 1024^2 window following a walker; its shader globals are
+  set only when they change.
+- No per-frame arrays in the manager's camera check and the cluster sync check.
+- Not done: the native items of the audit (crater spot binning, raw-pointer array access, native
+  input validation) need every shipped library rebuilt, and Linux cannot be built on the Windows
+  build host (`docs/TODO_NATIVE_PLATFORMS.md`). Partial texture uploads are not possible from
+  scripts in Godot 4.7 (an `ImageTexture`'s RenderingDevice texture cannot be copied into).
 
 ## [1.0.0] - 2026-10-10
 
