@@ -576,6 +576,9 @@ static func build_layer_array(textures: Array, format: Image.Format, fill: Color
 	for k: Array in _layer_arrays.keys():
 		if (_layer_arrays[k] as WeakRef).get_ref() == null:
 			_layer_arrays.erase(k)
+	for id: int in _layer_watched.keys():
+		if not is_instance_id_valid(id): # the texture was freed (its connection with it)
+			_layer_watched.erase(id)
 	_layer_arrays[key] = weakref(array)
 	for tex in textures:
 		if tex is Texture2D and not _layer_watched.has((tex as Texture2D).get_instance_id()):
@@ -672,6 +675,11 @@ static func _compressed_slices(sources: Array[Image], native: Image.Format, size
 		if img != null and img.get_width() == size and img.get_height() == size and img.has_mipmaps():
 			out.append(img)
 			continue
+		if not OS.has_feature("editor"):
+			# Godot registers its texture compressors only in editor builds (TOOLS_ENABLED: etcpak,
+			# astcenc register_types; cvtt and betsy build only for the editor): in an exported game
+			# Image.compress() fails with an error. Keep this channel RGBA8 there instead.
+			return [] as Array[Image]
 		var slice := _plain_slice(img, Image.FORMAT_RGBA8, size, fill)
 		if slice.compress(mode, Image.COMPRESS_SOURCE_NORMAL if normal else Image.COMPRESS_SOURCE_GENERIC, astc) != OK \
 				or slice.get_format() != native:
