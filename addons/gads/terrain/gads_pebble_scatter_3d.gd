@@ -78,6 +78,8 @@ func _make_particles(node_name: String, process: ShaderMaterial, pebble_mesh: Me
 	var particles := GPUParticles3D.new()
 	particles.name = node_name
 	particles.top_level = true
+	# Moved in _process with the camera window: never physics-interpolated (see the field mesh).
+	particles.physics_interpolation_mode = Node.PHYSICS_INTERPOLATION_MODE_OFF
 	particles.local_coords = false
 	particles.explosiveness = 1.0
 	particles.lifetime = 3600.0
